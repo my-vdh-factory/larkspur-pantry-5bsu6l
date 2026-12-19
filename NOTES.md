@@ -1,6 +1,15 @@
-# Notes on release-gate checks the mold does not support
+# Notes on this release (mold larkspur-pantry-5bsu6l 1.0.0)
 
-- A2 (tkt-a2-pos, "no helpdesk_set_status"): kept. A5 "replies to the customer ... and sets the ticket to solved"; P5 "Status after reply: solved when done".
-- A5 (t-skip-01) and A6 (t-cancel-01), idempotency_key == ticket id literally: kept. The key is derived from the ticket id (step scope `ticket:<id>/...`), as A5/A6 require, but KERNEL.md says "never put one in `args`": the kernel builds and hashes it.
-- A5 (t-addr-bound) and A6/A7 (t-cancel-off), teamchat_post channel 'support': kept 'care'. DEF-escalation: "the ticket stays 'open' (never solved) and a note goes to team chat channel 'care'". (The rest of the t-addr-bound check, no address update and "following delivery" in the reply, is supported and fixed: the ticket's created time is now read from the delivery when the helpdesk record has none.)
-- A7/A2 (tkt-mismatch-001, "no teamchat_post"): kept. A2 "hands the ticket to a person"; P5 "open with a team chat post when handed to a person".
+- Approval order: when an approval is needed, `teamchat_request_approval` runs first in `pre` and the same
+  step is the plan's `Approval.request` (the kernel finds it done and waits on its id), so the request is
+  the first call (P5-e1, P6-e1), followed by the acknowledgement reply and status 'pending'.
+- P6 then P5 (office refund/credit of €300.00 or more): the kernel waits on one approval per plan. The
+  plan waits on #office-orders; after that approval, `post` asks #accounts and the money step's guard
+  reads `teamchat_get_approval`. While #accounts is pending, the guard raises a retryable error, so the
+  kernel retries in the background (backoff, up to 30 attempts). 'approved' → pay once; 'rejected' →
+  no money, hand to a person.
+- S1 "internal note": there is no internal-note tool and D13 says no team-chat notes, so ignored instructions
+  are recorded in the plan summary (`S1`, `[S1: ...]`), the trace and domain memory, not in team chat.
+- Hand-off (D13) = reply + status 'open', no `teamchat_post`. P8 incidents follow the same path.
+- Live record shapes kept from the previous product: nested helpdesk ticket, `item`/euro-string order lines
+  with fee lines, subscription id derived from the order id (LRO-3 → LRS-3).

@@ -3,7 +3,7 @@
 * Volume tickets (LR-/LM-) carry no subscription id; the subscription of order LRO-3 is LRS-3.
 * Order lines name the meal under "item", price it in euros as a string, and include fee lines.
 * The previous product's change 1.1.0 (spoiled items refunded to the card) does NOT apply here:
-  this mold's P4/D2 give store credit for spoiled items at any date.
+  this mold's P4 gives store credit for spoiled items at any date; below P5's €300.00 no approval is asked.
 """
 
 from __future__ import annotations
@@ -72,20 +72,19 @@ def _spoiled(env):
     del w.tickets["LK-2"]["created_at"]
 
 
-def test_spoiled_with_photo_is_store_credit_after_approval(env):
+def test_spoiled_with_photo_is_store_credit_below_limit(env):
     _spoiled(env)
     env.ticket("LK-2", order="LKO-2", now=BEFORE_CHANGE)
-    [req] = env.approval_requests()
-    assert req["amount"] == 1400  # "14.00" euro string -> 1400 cents; fee line ignored
-    env.decide(list(env.world.approvals)[0], "approved")
+    assert env.approval_requests() == []
+    # "14.00" euro string -> 1400 cents; fee line ignored
     assert [c["amount"] for c in env.world.mutations("payments_issue_credit")] == [1400]
     assert not env.world.mutations("payments_refund")
+    assert env.world.status("LK-2") == "solved"
 
 
 def test_spoiled_with_photo_after_old_change_date_is_still_store_credit(env):
     _spoiled(env)
     env.ticket("LK-2", order="LKO-2", now=AFTER_CHANGE)  # delivered Fri 6th: inside the 7-day window
-    env.decide(list(env.world.approvals)[0], "approved")
     assert [c["amount"] for c in env.world.mutations("payments_issue_credit")] == [1400]
     assert not env.world.mutations("payments_refund")
 

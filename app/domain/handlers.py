@@ -1,79 +1,92 @@
 """Larkspur Pantry box desk: domain code (rules in mold/MOLD.md, contract in KERNEL.md).
 
-Deliveries:
-* ``ticket.created``          -> decide(): S1 reading, A1 incidents, A2 identification, A3 duplicates,
-                                 A7 office accounts, then the request rules (P2/A4/A5/A6, R1/P1, R3/A8/P3/P4)
-* ``approval.decided``        -> the kernel (runs the stored plan's post / on_rejected steps; AP1)
-* ``refund.settled``          -> recorded only; never a second refund (A9)
-* ``schedule.packing_report`` -> P6 weekly report
+Deliveries (mold ``deliveries``):
+* ``ticket.created``          -> decide(): S1 reading, P8 incidents, identification, P7 duplicates, then the
+                                 request rules (P10 skip/pause, P9 cancel, P11+C1 swap, P12 address,
+                                 C3+P3/P4 claims, P13 the rest), with P6 (office) and P5 (accounts) approvals
+* ``approval.decided``        -> the kernel (runs the stored plan's post / on_rejected steps)
+* ``refund.settled``          -> recorded only; never a money action (D12)
+* ``schedule.packing_report`` -> P14 weekly report
 * anything else               -> no action
 
-Every number, window and cutoff comes from ``ctx.rule_set()`` params (and the kitchen's own cutoffs
-from ``kitchen_get_cutoffs``); the approval channel, escalation status and reply signature come from
-the params file's ``approvals`` / ``escalation`` / ``replies`` sections. Money is integer euro cents.
+Every limit, channel, window, cutoff and the signature come from ``ctx.rule_set()`` params; the kitchen's
+live cutoffs come from ``kitchen_get_cutoffs``. Money is integer euro cents. Replies never cite rule ids
+(D14); hand-offs are reply + status 'open', no team-chat note (D13).
 """
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 from app.domain import reading as rd
 from app.domain import timing as tm
 from app.kernel.contract import Approval, Delivery, Outcome, Plan, Step
-from app.kernel.util import first, to_cents
+from app.kernel.util import days_between, first, to_cents
 from app.kernel.world import WorldError
 
-PENDING_STATUS = "pending"
-SOLVED_STATUS = "solved"
 REFUND_TOOL = "payments_refund"
 CREDIT_TOOL = "payments_issue_credit"
 APPROVAL_TOOL = "teamchat_request_approval"
-NOTE_TOOL = "teamchat_post"
-# A1 names the "kitchen/care team"; the care side is the escalation channel from params.
-KITCHEN_CHANNEL = "kitchen"
-# Mold fallbacks used only if the params file lacks its section (DEF-escalation, DEF-approvals, D3).
-_DEFAULT_ESCALATION = {"status": "open", "channel": "care"}
+PENDING = "pending"
+SOLVED = "solved"
 _DEFAULT_TZ = "Europe/Dublin"
 
 
-# ====================================================================== config ================
-class Cfg:
-    """The non-rule-set sections of params.json: approvals, escalation, replies."""
-
-    def __init__(self, params: dict | None):
-        params = params or {}
-        ap = params.get("approvals") or {}
-        esc = params.get("escalation") or {}
-        rep = params.get("replies") or {}
-        self.approval_channel = str(ap.get("channel") or "approvals")
-        self.approval_limit = int(ap.get("limit_cents") if ap.get("limit_cents") is not None else 0)
-        self.limit_inclusive = bool(ap.get("inclusive_at_limit", True))
-        self.handoff_status = str(esc.get("status") or _DEFAULT_ESCALATION["status"])
-        self.handoff_channel = str(esc.get("channel") or _DEFAULT_ESCALATION["channel"])
-        self.signature = str(rep.get("signature") or "Larkspur Pantry")
-        self.cite = bool(rep.get("cite_rules", True))
-        k = params.get("_kernel") or {}
-        self.tz = k.get("timezone") or None
-
-    def needs_approval(self, cents: int, rs_params: dict) -> bool:
-        """AP1: every amount above the limit (0 cents) asks first; at the limit is inclusive (no approval)."""
-        lim = rs_params.get("approval_limit_cents", rs_params.get("auto_limit", self.approval_limit))
-        lim = int(lim if lim is not None else self.approval_limit)
-        return cents > lim if self.limit_inclusive else cents >= lim
-
-
-def _cfg_from_file() -> Cfg:
-    """fallback() gets no ctx: read the params file inside app/domain."""
+# ====================================================================== mold sections ==========
+def _load_mold() -> dict:
+    """The mold's non-param sections (escalation status, reply style, approval inclusivity)."""
     try:
-        import json
-
-        here = __file__.replace("\\", "/").rsplit("/", 1)[0]
-        with open(f"{here}/params.json", encoding="utf-8") as fh:
-            return Cfg(json.load(fh))
+        here = Path(__file__).resolve().parent
+        return json.loads((here.parent.parent / "mold" / "mold.json").read_text(encoding="utf-8"))
     except Exception:
-        return Cfg({})
+        return {}
+
+
+_MOLD = _load_mold()
+HANDOFF = str((_MOLD.get("escalation") or {}).get("status") or "open")  # D13
+_REPLIES = _MOLD.get("replies") or {}
+_APPROVALS = _MOLD.get("approvals") or {}
+
+
+def _params_from_file() -> dict:
+    """fallback() gets no ctx: the first rule set's params from app/domain/params.json."""
+    try:
+        data = json.loads((Path(__file__).resolve().parent / "params.json").read_text(encoding="utf-8"))
+        return dict((data.get("rule_sets") or [{}])[0].get("params") or {})
+    except Exception:
+        return {}
+
+
+class Cfg:
+    """Everything numeric or named that the rules use, read from the rule set's params."""
+
+    def __init__(self, p: dict):
+        self.p = p or {}
+        lim = self.p.get("limit", self.p.get("approval_limit_cents", _APPROVALS.get("limit_cents")))
+        self.limit = int(lim) if lim is not None else None
+        self.limit_inclusive = bool(_APPROVALS.get("inclusive_at_limit", True))
+        self.accounts_channel = str(self.p.get("channel") or _APPROVALS.get("channel") or "accounts")
+        self.office_prefix = str(self.p.get("customer_id_prefix") or "")
+        self.office_channel = str(self.p.get("approval_channel") or "")
+        self.office_from = int(self.p.get("applies_from_cents") or 0)
+        self.signature = str(self.p.get("signature") or _REPLIES.get("signature") or "")
+        self.tz = str(self.p.get("timezone") or _DEFAULT_TZ)
+        self.claim_window = int(self.p["claim_window"]) if self.p.get("claim_window") is not None else None
+        self.photo_required = bool(self.p.get("photo_required", True))
+
+    def needs_accounts(self, cents: int) -> bool:
+        """P5: €300.00 or more (30000 cents, inclusive at the limit) needs #accounts approval."""
+        if self.limit is None or cents <= 0:
+            return False
+        return cents >= self.limit if self.limit_inclusive else cents > self.limit
+
+    def is_office(self, customer: str | None) -> bool:
+        """P6: customer ids starting with the office prefix ('office-acme' yes, 'cust-office-1' no)."""
+        return bool(self.office_prefix and customer and customer.strip().lower().startswith(self.office_prefix.lower()))
 
 
 # ====================================================================== entities ==============
@@ -90,14 +103,15 @@ def entity_of(d: Delivery) -> str | None:
         key = first(p, "refund_id", "id") or (f"{p.get('order_id')}:{p.get('amount')}" if p.get("order_id") else None)
         return f"refund-settled:{key}" if key else None
     if d.kind == "schedule.packing_report":
-        week = p.get("week")
-        if not week:
-            try:
-                week = tm.iso_week(d.now.astimezone(tm.zone(_DEFAULT_TZ)).date())
-            except ValueError:
-                return None
-        return f"packing-report:{week}"
+        return f"packing-report:{report_week(d, _params_from_file().get('timezone') or _DEFAULT_TZ)}"
     return None
+
+
+def report_week(d: Delivery, tz: str) -> str:
+    week = (d.payload or {}).get("week")
+    if isinstance(week, str) and week.strip():
+        return week.strip()
+    return tm.iso_week(d.now.astimezone(tm.zone(tz)).date())
 
 
 def payload_ticket_id(p: dict) -> str | None:
@@ -123,27 +137,18 @@ def _uniq(xs: list[str]) -> list[str]:
     return list(dict.fromkeys(x for x in xs if x))
 
 
-def reply_text(cfg: Cfg, body: str, rules: list[str]) -> str:
-    """Reply style: short, warm, plain English; says what was done; cites the rules; signed."""
-    refs = ", ".join(_uniq(rules))
-    ref = f"\n\n(Ref: {refs})" if cfg.cite and refs else ""
-    text = f"Hi there,\n\n{body.strip()}{ref}\n\nWarm wishes,\n{cfg.signature}"
-    return text[:2000]
+def reply_text(cfg: Cfg, body: str) -> str:
+    """P2: short and warm, says what was done or what we need, signed; no rule ids (D14)."""
+    return f"Hi there,\n\n{body.strip()}\n\nWarm wishes,\n{cfg.signature}"[:2000]
 
 
-def reply_step(tid: str, step_id: str, cfg: Cfg, body: str, rules: list[str]) -> Step:
-    return Step(id=step_id, tool="helpdesk_reply", args={"ticket_id": tid, "text": reply_text(cfg, body, rules)},
+def reply_step(tid: str, step_id: str, cfg: Cfg, body: str) -> Step:
+    return Step(id=step_id, tool="helpdesk_reply", args={"ticket_id": tid, "text": reply_text(cfg, body)},
                 scope=f"ticket:{tid}")
 
 
 def status_step(tid: str, step_id: str, status: str) -> Step:
     return Step(id=step_id, tool="helpdesk_set_status", args={"ticket_id": tid, "status": status},
-                scope=f"ticket:{tid}", optional=True)
-
-
-def note_step(tid: str, step_id: str, cfg: Cfg, text: str) -> Step:
-    """Internal team-chat note (escalation channel); never customer-facing, never critical."""
-    return Step(id=step_id, tool=NOTE_TOOL, args={"channel": cfg.handoff_channel, "text": text[:2000]},
                 scope=f"ticket:{tid}", optional=True)
 
 
@@ -229,8 +234,8 @@ _FILL_KEYS = ("customer", "customer_id", "order_id", "order", "subscription_id",
 
 
 def enrich_ticket(ticket: dict, payload: dict) -> dict:
-    """The helpdesk record, with the facts it lacks taken from the ticket.created delivery (the helpdesk's own
-    webhook: customer, order, subscription, created time, text). The record wins where it has a value."""
+    """The helpdesk record, with the facts it lacks taken from the ticket.created delivery. The record wins
+    where it has a value."""
     out = dict(ticket)
     srcs = [payload.get("ticket")] if isinstance(payload.get("ticket"), dict) else []
     srcs.append(payload)
@@ -248,8 +253,6 @@ def enrich_ticket(ticket: dict, payload: dict) -> dict:
 # ====================================================================== records ===============
 MEAL_LIST_KEYS = ("items", "lines", "line_items", "meals", "menu", "available_meals", "options", "catalog",
                   "catalogue", "meal_options", "box", "contents", "next_box")
-
-
 MEAL_ALLERGEN_KEYS = ("allergens", "contains", "allergen", "allergen_list")
 DECLARED_ALLERGEN_KEYS = ("allergens", "declared_allergens", "allergies", "allergen_list", "allergen")
 
@@ -276,6 +279,8 @@ def allergen_list(v: Any) -> list[str] | None:
 
 
 def meal_records(*sources: Any) -> list[dict]:
+    """Meals named on a record (order lines, subscription meals/menu). Fee lines are skipped; prices are
+    minor units unless written with a decimal point ("14.00" is euros)."""
     out: list[dict] = []
     for src in sources:
         if not isinstance(src, dict):
@@ -296,11 +301,12 @@ def meal_records(*sources: Any) -> list[dict]:
                     has_all = any(k in it for k in MEAL_ALLERGEN_KEYS)
                     alls = first(it, *MEAL_ALLERGEN_KEYS)
                     price = first(it, "price_cents", "price", "unit_price", "meal_price", "amount")
+                    qty = first(it, "qty", "quantity", "count")
                     out.append(
                         {
                             "name": str(name) if name is not None else "",
                             "price": to_cents(price, "minor") if price is not None else None,
-                            "qty": first(it, "qty", "quantity", "count"),
+                            "qty": int(qty) if isinstance(qty, int) and not isinstance(qty, bool) else None,
                             "has_allergens": has_all and (alls is not None),
                             "allergens": allergen_list(alls) or [],
                             "source": key,
@@ -334,7 +340,7 @@ def _stem(a: str) -> str:
 
 
 def allergen_conflict(declared: list[str], meal: dict | None, meal_name: str) -> tuple[str, list[str]]:
-    """R1/P1: ("conflict"|"safe"|"unknown", the declared allergens the meal contains)."""
+    """C1: ("conflict"|"safe"|"unknown", the declared allergens the meal contains)."""
     dec = [(a, _stem(a)) for a in declared if rd.norm(a)]
     if not dec:
         return "safe", []
@@ -360,7 +366,8 @@ def unit_price(order: dict, sub: dict | None, records: list[dict]) -> int | None
 
 
 def meal_amount(order: dict, sub: dict | None, text: str, reading: dict) -> tuple[int | None, list[str], int]:
-    """P3/P4 amount: meal price x meals affected. (cents|None, meal names, count)."""
+    """P3/P4 amount: meal price x meals affected, from the order/subscription data (never the text's numbers).
+    (cents|None, meal names, count)."""
     records = [r for r in meal_records(order) if r.get("price")] + [r for r in meal_records(sub or {}) if r.get("price")]
     names = list(dict.fromkeys(r["name"] for r in records))
     hit = rd.mentioned(names, text)
@@ -378,12 +385,13 @@ def meal_amount(order: dict, sub: dict | None, text: str, reading: dict) -> tupl
     count = reading.get("count") or 0
     unit = unit_price(order, sub, records)
     if hit:
-        prices = [find_meal(records, h)["price"] for h in hit]
-        if any(not p for p in prices):
+        recs = [find_meal(records, h) for h in hit]
+        if any(not r["price"] for r in recs):
             return None, hit, count or len(hit)
         if len(hit) == 1 and count > 1:
-            return prices[0] * count, hit, count
-        return sum(prices), hit, max(len(hit), count or 0)
+            n = min(count, recs[0]["qty"]) if recs[0].get("qty") else count
+            return recs[0]["price"] * n, hit, n
+        return sum(r["price"] for r in recs), hit, max(len(hit), count or 0)
     if unit:
         n = count or 1
         return unit * n, [], n
@@ -430,29 +438,6 @@ def sub_id_in(*sources: Any) -> str | None:
     return None
 
 
-_OFFICE_WORDS = ("office", "business", "corporate", "company", "b2b")
-
-
-def is_office(customer: str | None, *records: Any) -> bool:
-    """A7: the account is marked as an office/business account on a system record."""
-    for rec in records:
-        if not isinstance(rec, dict):
-            continue
-        for k in ("office", "is_office", "business", "is_business", "office_account", "business_account", "b2b"):
-            if rec.get(k) is True:
-                return True
-        for k in ("account_type", "customer_type", "account_kind", "segment", "account", "customer_segment",
-                  "plan_type", "tier", "channel_type"):
-            v = rec.get(k)
-            if isinstance(v, str) and any(w in v.lower() for w in _OFFICE_WORDS):
-                return True
-        for k in ("customer", "account"):
-            v = rec.get(k)
-            if isinstance(v, dict) and is_office(None, v):
-                return True
-    return bool(customer) and re.match(r"^(office|biz|business|corp)[-_]", customer, re.I) is not None
-
-
 _DAY_KEYS = ("delivery_day", "delivery_days", "day", "delivery_weekday", "weekday", "day_of_week",
              "delivery_day_of_week", "delivery")
 _DATE_KEYS = ("next_delivery", "next_delivery_date", "next_delivery_at", "delivery_date", "deliver_on",
@@ -477,56 +462,52 @@ def weekday_of(v: Any, tz: str, dates_only: bool = False) -> str | None:
 
 
 def same_party(a: str | None, b: str | None) -> bool:
-    """A2: two customer ids name the same account (case and spacing are not identity)."""
+    """Two customer ids name the same account (case and spacing are not identity)."""
     return (a or "").strip().casefold() == (b or "").strip().casefold()
 
 
 # ====================================================================== plans =================
-def handoff_plan(tid: str, cfg: Cfg, rs_id: str, rules: list[str], summary: str, body: str,
-                 notes: list[str] | None = None, data: dict | None = None) -> Plan:
-    """Escalation: reply + team-chat note + status open. No change, no money."""
+TEAM_TODAY = "a teammate will follow up with you today"
+
+
+def handoff_plan(tid: str, cfg: Cfg, rs_id: str, rules: list[str], summary: str, body: str = "",
+                 notes: list[str] | None = None, pre: list[Step] | None = None) -> Plan:
+    """D13 hand-off: reply + status 'open'. No change, no money, no team-chat note."""
     rules = _uniq(rules)
-    msg = body or ("Thanks for getting in touch. We've handed your ticket to a person on our team, who is looking "
-                   "into it and will follow up with you today.")
-    note = f"[{','.join(rules)}] Ticket {tid} handed to a person: {summary}."
-    if notes:
-        note += " " + " ".join(notes)
+    msg = body or f"Thanks for getting in touch. We've passed your message to our team, and {TEAM_TODAY}."
     return Plan(
         entity=f"ticket:{tid}",
-        summary=f"{','.join(rules)}: {summary}; ticket {tid} handed to a person ({cfg.handoff_status})",
+        summary=f"{','.join(rules)}: {summary}; no money moved; ticket {tid} handed to a person ({HANDOFF})"
+                + (f" [S1: {' '.join(notes)}]" if notes else ""),
         rules=rules,
         rule_set=rs_id,
-        post=[
-            reply_step(tid, "reply-handoff", cfg, msg, rules),
-            note_step(tid, "note-handoff", cfg, note),
-            status_step(tid, "status-handoff", cfg.handoff_status),
-        ],
-        final_status=cfg.handoff_status,
-        data={**(data or {}), "notes": notes or []},
+        pre=list(pre or []),
+        post=[reply_step(tid, "reply-handoff", cfg, msg), status_step(tid, "status-handoff", HANDOFF)],
+        final_status=HANDOFF,
+        data={"notes": notes or []},
     )
 
 
 def ask_plan(tid: str, cfg: Cfg, rs_id: str, rules: list[str], summary: str, body: str, ctx: Any, why: str,
-             notes: list[str] | None = None, status: str = PENDING_STATUS) -> Plan:
-    """Ask the customer for what is missing; nothing else happens (status pending)."""
+             notes: list[str] | None = None, pre: list[Step] | None = None) -> Plan:
+    """Ask the customer for what is missing; nothing else happens (D5: status pending)."""
     rules = _uniq(rules)
     ctx.memory_put(f"awaiting:{tid}", why)
-    pre = [note_step(tid, "note-s1", cfg, " ".join(notes))] if notes else []
     return Plan(
         entity=f"ticket:{tid}",
-        summary=f"{','.join(rules)}: {summary}; asked the customer; ticket {tid} {status}",
+        summary=f"{','.join(rules)}: {summary}; asked the customer; ticket {tid} {PENDING}"
+                + (f" [S1: {' '.join(notes)}]" if notes else ""),
         rules=rules,
         rule_set=rs_id,
-        pre=pre,
-        post=[reply_step(tid, "reply-ask", cfg, body, rules), status_step(tid, "status-ask", status)],
-        final_status=status,
+        pre=list(pre or []),
+        post=[reply_step(tid, "reply-ask", cfg, body), status_step(tid, "status-ask", PENDING)],
+        final_status=PENDING,
         data={"notes": notes or [], "awaiting": why},
     )
 
 
 def _team_msg(why: str) -> str:
-    return (f"Thanks for getting in touch. {why[0].upper() + why[1:]}, so we've handed your ticket to a person on "
-            "our team, who will follow up with you today.")
+    return f"Thanks for getting in touch. {why[0].upper() + why[1:]}, so we've passed your ticket to our team and {TEAM_TODAY}."
 
 
 # ====================================================================== decide ================
@@ -543,32 +524,34 @@ async def decide(d: Delivery, ctx: Any) -> Plan | Outcome:
 
 
 def settle(d: Delivery, ctx: Any) -> Outcome:
-    """A refund settlement is recorded against the order; it never triggers money (A9)."""
+    """D12: a refund settlement is recorded against the order; it never triggers money."""
     p = d.payload or {}
     key = first(p, "refund_id", "id") or f"{p.get('order_id')}:{p.get('amount')}"
-    ctx.memory_put(f"settled:{key}", {"order_id": p.get("order_id"), "amount": p.get("amount"), "at": d.virtual_now})
-    return Outcome("handled", f"A9: refund {key} settled for order {p.get('order_id')}; recorded, no action")
+    ctx.memory_put(f"settled:{key}", {"order_id": p.get("order_id"), "amount": p.get("amount"),
+                                      "status": p.get("status"), "at": d.virtual_now})
+    return Outcome("handled", f"refund {key} settled for order {p.get('order_id')}; recorded, no money action")
 
 
 async def decide_ticket(d: Delivery, ctx: Any) -> Plan | Outcome:
     payload = d.payload or {}
     tid = payload_ticket_id(payload)
-    cfg = Cfg(getattr(ctx, "params", None))
     rs_id, p = ctx.rule_set()
+    cfg = Cfg(p)
     if not tid:
-        return Outcome("rejected", "A2: ticket.created without a ticket_id; nothing to reply to")
+        return Outcome("rejected", "ticket.created without a ticket_id; nothing to reply to")
 
     ticket, err = await read(ctx, "helpdesk_get_ticket", {"ticket_id": tid})
     if ticket is None:
-        return Outcome("handled", f"A2: ticket {tid} unknown ({err}); no reply possible, no action")
+        return Outcome("handled", f"ticket {tid} unknown ({err}); no reply possible, no action")
     if not isinstance(ticket, dict):
-        return handoff_plan(tid, cfg, rs_id, ["A2", "P5"], "ticket record unreadable", "")
+        return handoff_plan(tid, cfg, rs_id, ["P13"], "ticket record unreadable")
     if _id(first(ticket, "merged_into", "merged_into_ticket_id")):
-        return Outcome("handled", f"A3: ticket {tid} is merged into {ticket.get('merged_into')}; no reply, no action")
+        return Outcome("handled", f"P7: ticket {tid} is merged into {ticket.get('merged_into')}; no reply, no action")
     ticket = enrich_ticket(ticket, payload)
 
     created = tm.to_dt(first(ticket, "created_at", "created"), "UTC") or ctx.now
     rs_id, p = ctx.rule_set(anchor=created.isoformat())
+    cfg = Cfg(p)
     text = ticket_text(ticket)
     reading = await rd.read_ticket(ctx, text, ticket)
     ctx.trace("reading", ticket=tid, reading={k: v for k, v in reading.items() if k != "new_address"})
@@ -576,81 +559,63 @@ async def decide_ticket(d: Delivery, ctx: Any) -> Plan | Outcome:
     notes: list[str] = []
     rules0: list[str] = []
     if reading["injection"]:
+        # S1: the instructions are ignored; the request is decided by the rules only
         rules0.append("S1")
-        notes.append(f"S1: ticket {tid} contains instructions to the desk; they were ignored and the "
-                     "ticket was decided by the rules only.")
+        notes.append(f"ticket {tid} contains instructions to the desk; they were ignored.")
         ctx.trace("instructions_ignored", ticket=tid)
+        ctx.memory_put(f"s1-ignored:{tid}", {"at": d.virtual_now})
 
-    # ---- A1: allergen found in a delivered box / illness: always a person, no money, no change ---
+    # ---- P8: allergen found in a delivered box / reaction: a person, no money, no change ----------
     if reading["incident"]:
-        plan = handoff_plan(
-            tid, cfg, rs_id, rules0 + ["A1", "P5"], "allergen/illness report; no money and no change",
-            "Thank you for telling us, and we're so sorry. Allergy and food safety matter a great deal to us: "
-            "the team is looking into it now, and we've handed your ticket to a person on our team who will "
-            "contact you today.",
+        return handoff_plan(
+            tid, cfg, rs_id, rules0 + ["P8", "P2"], "allergen/illness reported in a delivered box",
+            "We're so sorry, and thank you for telling us. Our team is looking into it now and will be in touch "
+            "with you today.",
             notes,
         )
-        # A1: "posts the ticket to the kitchen/care team with teamchat_post" (food safety goes to the kitchen;
-        # the hand-off note goes to the escalation channel as for every hand-off)
-        plan.post.insert(1, Step(
-            id="note-a1-kitchen", tool=NOTE_TOOL, scope=f"ticket:{tid}", optional=True,
-            args={"channel": KITCHEN_CHANNEL,
-                  "text": f"[A1] Food-safety report on ticket {tid}, order {payload.get('order_id') or '?'}: "
-                          f"\"{text.strip()[:1500]}\""}))
-        return plan
 
-    # ---- S1: nothing genuine left to handle -> a person (unless it answers a question we asked) ----
-    if reading["intent"] == "other":
-        t_cust = _id(first(ticket, "customer", "customer_id"), "customer_id")
-        t_ord = _id(first(ticket, "order_id", "order"), "order_id") or _id(payload.get("order_id"))
-        cont = None
-        if t_cust and t_ord:
-            _, cont = await find_duplicate(ctx, tid, t_ord, t_cust, "other", created)
-        if not cont:
-            return handoff_plan(tid, cfg, rs_id, rules0 + ["P5"], "request not covered by the desk's rules", "",
-                                notes)
-
-    # ---- A2: identification from the systems ------------------------------------------------------
+    # ---- identification from the systems ----------------------------------------------------------
     customer = _id(first(ticket, "customer", "customer_id"), "customer_id")
     t_order = _id(first(ticket, "order_id", "order"), "order_id")
     p_order = _id(payload.get("order_id"))
     if t_order and p_order and t_order != p_order:
-        return handoff_plan(tid, cfg, rs_id, rules0 + ["A2"], f"order id {p_order} does not match the ticket's "
+        return handoff_plan(tid, cfg, rs_id, rules0 + ["P13"], f"order id {p_order} does not match the ticket's "
                             f"{t_order}", _team_msg("we need to check which order this is about"), notes)
     order_id = t_order or p_order
     if not order_id:
-        return ask_plan(tid, cfg, rs_id, rules0 + ["A2", "P5"], "no order id on the ticket",
+        if reading["intent"] == "other" and not reading["taste"]:
+            return handoff_plan(tid, cfg, rs_id, rules0 + ["P13"], "request not clear and no order id", "", notes)
+        return ask_plan(tid, cfg, rs_id, rules0 + ["P2"], "no order id on the ticket",
                         "Thanks for getting in touch. Could you reply with your order number so we can find your "
                         "box? We'll sort it as soon as we have it.", ctx, "order_id", notes)
     order, err = await read(ctx, "orders_get", {"order_id": order_id})
     if not isinstance(order, dict):
-        return ask_plan(tid, cfg, rs_id, rules0 + ["A2", "P5"], f"order {order_id} unknown ({err})",
-                        f"Thanks for getting in touch. We couldn't find an order with the number {order_id}. Could "
-                        "you reply with the right order number? Nothing has been changed yet.", ctx, "order_id", notes)
+        return handoff_plan(tid, cfg, rs_id, rules0 + ["P13"], f"order {order_id} not found ({err})",
+                            _team_msg("we couldn't find that order straight away"), notes)
     o_customer = _id(first(order, "customer", "customer_id"), "customer_id")
     if customer and o_customer and not same_party(o_customer, customer):
-        return handoff_plan(tid, cfg, rs_id, rules0 + ["A2"], f"ticket customer does not match order {order_id}'s "
-                            "customer; nothing changed", _team_msg("we need to check the account on this order"), notes)
+        return handoff_plan(tid, cfg, rs_id, rules0 + ["P13", "P12"], f"ticket customer does not match order "
+                            f"{order_id}'s customer; nothing changed",
+                            _team_msg("we need to check the account on this order"), notes)
     customer = customer or o_customer
     if not customer:
-        return handoff_plan(tid, cfg, rs_id, rules0 + ["A2"], "no customer on the ticket or the order",
+        return handoff_plan(tid, cfg, rs_id, rules0 + ["P13"], "no customer on the ticket or the order",
                             _team_msg("we need to check your account"), notes)
 
-    # ---- A3: duplicates / continuation of a ticket waiting on the customer -------------------------
+    # ---- P7: duplicates / continuation of a ticket waiting on the customer -----------------------
     target_tid, target_ticket, merged_from = tid, ticket, None
-    dup, cont = await find_duplicate(ctx, tid, order_id, customer, reading["intent"], created)
+    dup, cont = await find_duplicate(ctx, tid, order_id, customer, reading, created)
     if dup:
         return Plan(
             entity=f"ticket:{tid}",
-            summary=f"A3: ticket {tid} duplicates open ticket {dup} (same customer, same request); merged into "
-                    f"{dup}, no reply, no action",
-            rules=_uniq(rules0 + ["A3"]),
+            summary=f"{','.join(_uniq(rules0 + ['P7']))}: ticket {tid} duplicates ticket {dup} (same customer, same "
+                    f"box); merged into {dup}; no reply, no second action",
+            rules=_uniq(rules0 + ["P7"]),
             rule_set=rs_id,
-            pre=[note_step(tid, "note-s1", cfg, " ".join(notes))] if notes else [],
             post=[Step(id="merge", tool="helpdesk_merge", args={"ticket_id": tid, "into_ticket_id": dup},
                        scope=f"ticket:{tid}")],
             final_status="merged",
-            data={"merged_into": dup},
+            data={"merged_into": dup, "notes": notes},
         )
     if cont:
         # the customer answered our question in a new ticket: merge it in and act once, on the older one
@@ -665,47 +630,60 @@ async def decide_ticket(d: Delivery, ctx: Any) -> Plan | Outcome:
         if att_new:
             combined["has_photo"] = True
         reading = await rd.read_ticket(ctx, text, combined)
-        if reading["intent"] == "other":
-            reading["intent"] = str(ctx.memory_get(f"awaiting-intent:{older_id}") or "other")
         if why == "cancel_confirm":
-            # A6: only the customer's answer decides whether the cancel is now clear
-            reading["cancel_definite"] = rd.cancel_definite(new_text) or rd.affirmative(new_text)
+            ans = rd.cancel_kind(new_text)
+            if ans == "subscription" or (ans is None and re.search(r"\bsubscription\b", new_text, re.I)
+                                         and not re.search(rd.UNSURE_CANCEL, new_text, re.I)):
+                reading["intent"] = "cancel_subscription"
+            elif ans == "week" or re.search(r"\bskip\b", new_text, re.I):
+                reading["intent"] = "cancel_week"
+            else:
+                reading["intent"] = "cancel_unclear"
+        elif reading["intent"] == "other" or why in ("photo", "pause_until", "swap_meal", "address", "missing_meal"):
+            prior = str(ctx.memory_get(f"awaiting-intent:{older_id}") or "other")
+            if prior != "other":
+                reading["intent"] = prior
         if reading["injection"] and "S1" not in rules0:
             rules0.append("S1")
-            notes.append(f"S1: ticket {tid} contains instructions to the desk; ignored.")
+            notes.append(f"ticket {tid} contains instructions to the desk; they were ignored.")
         created = tm.to_dt(first(older, "created_at", "created"), "UTC") or created
 
-    t = Ticket(d, ctx, cfg, p, rs_id, target_tid, target_ticket, text, created, customer, order_id, order, reading)
+    t = Ticket(d, ctx, cfg, rs_id, target_tid, target_ticket, text, created, customer, order_id, order, reading)
     t.rules, t.notes, t.merged_from = rules0, notes, merged_from
     ctx.memory_put(f"awaiting-intent:{target_tid}", reading["intent"])
-
-    # ---- A7: office/business accounts go to their account manager ---------------------------------
-    if is_office(customer, ticket, order):
-        return t.handoff(["A7", "P5"], "office/business account; no automatic change or money",
-                         "Thanks for getting in touch. Your account manager will follow up with you on this today.")
 
     intent = reading["intent"]
     if intent == "skip":
         return await t.skip()
+    if intent == "cancel_week":
+        return await t.skip(via_cancel=True)
     if intent == "pause":
         return await t.pause()
-    if intent == "cancel":
+    if intent == "cancel_subscription":
         return await t.cancel()
+    if intent == "cancel_unclear":
+        return t.ask(["P9"], "cancel could mean this week's box or the subscription; nothing changed",
+                     "Thanks for getting in touch. Just so we get this right: would you like us to skip this week's "
+                     "box, or cancel the subscription altogether? Reply with 'skip this week' or 'cancel the "
+                     "subscription' and we'll sort it. Nothing has been changed yet.", "cancel_confirm")
     if intent == "address_change":
         return await t.address()
-    if intent == "meal_swap":
+    if intent == "swap":
         return await t.swap()
     if intent == "missing_item":
         return await t.complaint("missing")
     if intent == "spoiled_item":
         return await t.complaint("spoiled")
-    return t.handoff(["P5"], "request not covered by the desk's rules", "")
+    if reading.get("taste"):
+        return t.polite_taste()
+    return t.handoff(["P13"], "request could not be classified", "")
 
 
-async def find_duplicate(ctx: Any, tid: str, order_id: str, customer: str, intent: str,
+async def find_duplicate(ctx: Any, tid: str, order_id: str, customer: str, reading: dict,
                          created: Any) -> tuple[str | None, tuple[str, dict] | None]:
-    """A3: (older open ticket with the same request -> merge into it, or an older ticket waiting on this
-    customer's answer -> continue it). Searches by order and by customer."""
+    """P7: (earlier unmerged ticket from the same customer about the same box -> merge into it, or an earlier
+    ticket waiting on this customer's answer -> continue it). Searches by order id and customer id."""
+    intent = reading["intent"]
     ids: list[str] = []
     for q in _uniq([order_id, customer]):
         res, _ = await read(ctx, "helpdesk_search", {"query": q})
@@ -714,67 +692,72 @@ async def find_duplicate(ctx: Any, tid: str, order_id: str, customer: str, inten
             oid = _id(x, "ticket_id")
             if oid and oid != tid and oid not in ids:
                 ids.append(oid)
-    if not ids:
-        return None, None
     best: tuple | None = None
     cont: tuple | None = None
     for oid in ids:
         o, _ = await read(ctx, "helpdesk_get_ticket", {"ticket_id": oid})
         if not isinstance(o, dict) or _id(first(o, "merged_into", "merged_into_ticket_id")):
             continue
-        o_status = str(o.get("status") or "").lower()
-        if o_status in ("closed", "solved", "resolved"):
-            continue  # A3 merges only into another *open* ticket
         o_cust = _id(first(o, "customer", "customer_id"), "customer_id")
         if o_cust and not same_party(o_cust, customer):
             continue
         o_order = _id(first(o, "order_id", "order"), "order_id")
-        if o_order not in (order_id, None) or (o_status == "solved" and o_order != order_id):
-            continue
+        if o_order != order_id:
+            continue  # another box: not a duplicate (P7 boundary)
         ocreated = tm.to_dt(first(o, "created_at", "created"), "UTC")
+        decided = bool(ctx.prior(f"ticket:{oid}"))
+        if ocreated is not None and created is not None:
+            if ocreated > created or (ocreated == created and not decided and oid > tid):
+                continue  # the other ticket is the newer one
         key = (ocreated or created, oid)
-        # the ticket being delivered is the newer one, unless the other's own created time is later
-        if ocreated is not None and created is not None and ocreated > created:
-            continue
-        if ctx.memory_get(f"awaiting:{oid}"):
+        awaiting = ctx.memory_get(f"awaiting:{oid}")
+        if awaiting:
             o_intent = ctx.memory_get(f"awaiting-intent:{oid}")
-            if intent == o_intent or intent == "other":
+            same_kind = intent == o_intent or intent == "other" or (
+                str(o_intent or "").startswith("cancel") and (intent.startswith("cancel") or intent == "skip"))
+            if same_kind:
                 if cont is None or key < cont[0]:
                     cont = (key, oid, o)
-            continue
+                continue
         otext = ticket_text(o)
         if otext.strip() or o.get("kind"):
             oread = await rd.read_ticket(ctx, otext, o)
-            if oread["intent"] != intent:
+            if not _same_request(oread["intent"], intent):
                 continue
-        elif o_order != order_id:
-            # the open ticket's words are not on its record: only the same order makes it the same request
-            continue
         if best is None or key < best:
             best = key
-    if best:
-        return best[1], None
     if cont:
         return None, (cont[1], cont[2])
+    if best:
+        return best[1], None
     return None, None
 
 
-def record(ctx: Any, t: Ticket, action: str, day: str | None, week: str | None, detail: str) -> None:
-    """Remember an applied box change for the P6 packing report (by ISO week of the box it affects)."""
+def _same_request(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    group = {"missing_item": "claim", "spoiled_item": "claim", "cancel_subscription": "cancel",
+             "cancel_unclear": "cancel", "cancel_week": "cancel"}
+    return group.get(a, a) == group.get(b, b) and a in group
+
+
+def record(ctx: Any, t: Ticket, action: str, day: str | None, week: str | None, detail: str,
+           rolled: bool = False) -> None:
+    """Remember an applied box change for the P14 packing report (by ISO week of the box it affects)."""
     if week is None:
         d0 = t.created_local.date()
         week = tm.iso_week(d0 + timedelta(days=(7 - d0.weekday()) % 7))
     ctx.memory_put(f"boxlog:{week}:{t.tid}:{action}",
-                   {"ticket": t.tid, "action": action, "day": day, "detail": detail})
+                   {"ticket": t.tid, "action": action, "day": day, "detail": detail, "rolled": rolled})
 
 
 # ====================================================================== one ticket ============
 class Ticket:
-    def __init__(self, d, ctx, cfg, p, rs_id, tid, ticket, text, created, customer, order_id, order, reading):
-        self.d, self.ctx, self.cfg, self.p, self.rs_id = d, ctx, cfg, p, rs_id
+    def __init__(self, d, ctx, cfg: Cfg, rs_id, tid, ticket, text, created, customer, order_id, order, reading):
+        self.d, self.ctx, self.cfg, self.p, self.rs_id = d, ctx, cfg, cfg.p, rs_id
         self.tid, self.ticket, self.text = tid, ticket, text
         self.created = created
-        self.tz = cfg.tz or str(order.get("tz") or "") or _DEFAULT_TZ
+        self.tz = cfg.tz
         self.created_local = created.astimezone(tm.zone(self.tz))
         self.customer, self.order_id, self.order = customer, order_id, order
         self.reading = reading
@@ -786,49 +769,55 @@ class Ticket:
         self._cuts: dict | None = None
 
     # ---------------------------------------------------------------- shared --------------------
-    def _merge_steps(self) -> list[Step]:
+    def _pre(self) -> list[Step]:
         if not self.merged_from:
             return []
-        return [Step(id="merge", tool="helpdesk_merge",
-                     args={"ticket_id": self.merged_from, "into_ticket_id": self.tid},
+        return [Step(id="merge", tool="helpdesk_merge", args={"ticket_id": self.merged_from, "into_ticket_id": self.tid},
                      scope=f"ticket:{self.merged_from}")]
 
-    def _pre(self) -> list[Step]:
-        pre = self._merge_steps()
-        if self.notes:
-            pre.append(note_step(self.tid, "note-s1", self.cfg, " ".join(self.notes)))
-        return pre
-
     def _rules(self, rules: list[str]) -> list[str]:
-        return _uniq(self.rules + (["A3"] if self.merged_from else []) + rules)
+        return _uniq(self.rules + (["P7"] if self.merged_from else []) + rules)
 
     def handoff(self, rules: list[str], summary: str, body: str) -> Plan:
-        plan = handoff_plan(self.tid, self.cfg, self.rs_id, self._rules(rules), summary, body, self.notes)
-        plan.pre = self._merge_steps()
-        return plan
+        return handoff_plan(self.tid, self.cfg, self.rs_id, self._rules(rules + ["P2"]), summary, body, self.notes,
+                            pre=self._pre())
 
     def ask(self, rules: list[str], summary: str, body: str, why: str) -> Plan:
-        plan = ask_plan(self.tid, self.cfg, self.rs_id, self._rules(rules), summary, body, self.ctx, why)
-        plan.pre = self._pre()
-        plan.data["notes"] = self.notes
-        return plan
+        return ask_plan(self.tid, self.cfg, self.rs_id, self._rules(rules + ["P2"]), summary, body, self.ctx, why,
+                        self.notes, pre=self._pre())
+
+    def polite_taste(self) -> Plan:
+        """P4: 'not to my taste' is not spoiled: no money, a polite reply."""
+        rules = self._rules(["P4", "P2"])
+        return Plan(
+            entity=f"ticket:{self.tid}",
+            summary=f"{','.join(rules)}: meal not to the customer's taste (not spoiled); no money; ticket {self.tid} "
+                    f"{SOLVED}",
+            rules=rules, rule_set=self.rs_id, pre=self._pre(),
+            post=[reply_step(self.tid, "reply-taste", self.cfg,
+                             "Thanks so much for the feedback, and we're sorry that meal wasn't to your taste. We've "
+                             "passed it on to our kitchen. You can swap meals in your upcoming boxes any time before "
+                             "the packing cutoff."),
+                  status_step(self.tid, "status-taste", SOLVED)],
+            final_status=SOLVED, data={"notes": self.notes},
+        )
 
     async def subscription(self) -> Plan | None:
-        """A2: read and verify the subscription; an ask/hand-off plan if it cannot be identified."""
+        """Read and verify the subscription; a hand-off plan (P13) if it cannot be found or isn't theirs."""
         sid = sub_id_in(self.d.payload or {}, self.ticket, self.order)
         sub, err = None, "no subscription id on the ticket or order"
         if sid:
             sub, err = await read(self.ctx, "orders_get_subscription", {"subscription_id": sid})
         else:
-            # no id on the records: the subscription service may know the order's (or customer's) subscription
+            # no id on the records: the subscription service may know the order's subscription
             for key in (*derived_sub_ids(self.order_id), self.order_id, self.customer):
                 got, _ = await read(self.ctx, "orders_get_subscription", {"subscription_id": key})
                 if isinstance(got, dict) and _id(first(got, "subscription_id", "id")):
                     sub, sid = got, _id(first(got, "subscription_id", "id"))
                     break
         if sub is None:
-            # S1/A2: an id written in the ticket text is only a lookup key; it is used only when the
-            # subscription service says that subscription belongs to this ticket's customer
+            # S1: an id written in the ticket text is only a lookup key, used only when the subscription
+            # service says that subscription belongs to this ticket's customer
             for cand in rd.sub_ids_in_text(self.text):
                 got, _ = await read(self.ctx, "orders_get_subscription", {"subscription_id": cand})
                 if not isinstance(got, dict):
@@ -836,39 +825,36 @@ class Ticket:
                 owner = _id(first(got, "customer", "customer_id"), "customer_id")
                 if owner and same_party(owner, self.customer):
                     sub, sid = got, cand
-                    self.notes.append(f"A2: subscription {cand} from the ticket text, verified as {owner}'s.")
                     break
         if not isinstance(sub, dict) or not sid:
-            return self.ask(["A2", "P5"], f"subscription {sid or '?'} unknown ({err}); nothing changed",
-                            "Thanks for getting in touch. We couldn't find the subscription for that order. Could you "
-                            "reply with the right order number? Nothing has been changed yet.", "order_id")
+            return self.handoff(["P13"], f"subscription {sid or '?'} not found ({err}); nothing changed",
+                                _team_msg("we couldn't find the subscription for that order straight away"))
         s_cust = _id(first(sub, "customer", "customer_id"), "customer_id")
         if s_cust and not same_party(s_cust, self.customer):
-            return self.handoff(["A2"], f"subscription {sid} belongs to another customer; nothing changed",
+            return self.handoff(["P13"], f"subscription {sid} belongs to another customer; nothing changed",
                                 _team_msg("we need to check the account on this subscription"))
         status = str(sub.get("status") or "").lower()
-        if status in ("cancelled", "canceled") and self.reading["intent"] != "cancel":
-            return self.handoff(["A2", "P5"], f"subscription {sid} is cancelled",
+        if status in ("cancelled", "canceled") and self.reading["intent"] != "cancel_subscription":
+            return self.handoff(["P13"], f"subscription {sid} is cancelled",
                                 _team_msg("your subscription shows as cancelled"))
-        if is_office(self.customer, sub):
-            return self.handoff(["A7", "P5"], "office/business account; no automatic change or money",
-                                "Thanks for getting in touch. Your account manager will follow up with you on this "
-                                "today.")
         self.sub, self.sub_id = sub, sid
         return None
 
     async def cutoffs(self) -> dict:
+        """P1: params cutoffs, with the kitchen's live answer (kitchen_get_cutoffs) winning where it answers."""
         if self._cuts is None:
             kitchen, _ = await read(self.ctx, "kitchen_get_cutoffs", {})
-            if isinstance(kitchen, dict) and kitchen.get("tz") and not self.cfg.tz:
+            if isinstance(kitchen, dict) and kitchen.get("tz"):
                 self.tz = str(kitchen["tz"])
                 self.created_local = self.created.astimezone(tm.zone(self.tz))
             self._cuts = tm.cutoff_map(self.p, kitchen if isinstance(kitchen, dict) else None)
+            days = self.p.get("delivery_days")
+            if isinstance(days, list) and days:
+                self._cuts = {k: v for k, v in self._cuts.items() if k in [str(x).lower()[:3] for x in days]} or self._cuts
         return self._cuts
 
     def delivery_day(self) -> str | None:
-        """P2: the subscription's delivery day (orders_get_subscription), else the order's; a weekday name or
-        a date on either record, and as a last resort the weekday this order is delivered on."""
+        """The subscription's delivery day (orders_get_subscription), else the order's."""
         for src in (self.sub or {}, self.order):
             for k in _DAY_KEYS:
                 got = weekday_of(src.get(k), self.tz)
@@ -882,44 +868,103 @@ class Ticket:
         return None
 
     async def box(self) -> tuple | None:
-        """P2 for the subscription's delivery day at the ticket's created time (Irish time)."""
+        """P1 for the subscription's delivery day at the ticket's created time (Irish time; D3: 18:00 is closed)."""
         cuts = await self.cutoffs()
         day = self.delivery_day()
         if not day:
             return None
-        return tm.box_for_change(self.created_local, day, cuts, self.tz, int(self.p.get("late_shift_weeks") or 1))
+        return tm.box_for_change(self.created_local, day, cuts, self.tz, 1)
 
-    def finish(self, rules: list[str], steps: list[Step], done_body: str, summary: str,
-               data: dict | None = None) -> Plan:
-        """A5: a direct change (no money): do it, confirm, solve."""
-        rules = self._rules(rules + ["P5"])
-        final_status = SOLVED_STATUS
+    def _packed(self, upcoming, box) -> str:
+        return (f"This week's box ({tm.box_label(upcoming)}) is already packed, so it will still arrive as planned; "
+                f"the change applies from the following week's box, {tm.box_label(box)}.")
+
+    # ---------------------------------------------------------------- acting --------------------
+    def act(self, rules: list[str], steps: list[Step], done_body: str, summary: str, data: dict | None = None,
+            what: str = "") -> Plan:
+        """Do the change(s)/money, confirm, solve; behind P6 (office) and/or P5 (accounts) approvals.
+
+        With an approval, the request step runs first in ``pre`` (P5/P6: the first call is the approval request),
+        then the acknowledgement and 'pending'; the kernel finds the request already done and waits on its id."""
+        tid, cfg = self.tid, self.cfg
+        money = sum(s.money_cents or 0 for s in steps)
+        office = cfg.is_office(self.customer) and money >= cfg.office_from
+        accounts = money > 0 and cfg.needs_accounts(money)
+        rules = self._rules(rules + (["P6"] if office else []) + (["P5"] if accounts else []) + ["P2"])
+        final = SOLVED
+        tail: list[Step] = []
         others = [i for i in self.reading.get("secondary") or [] if i != self.reading["intent"]]
-        tail_note: list[Step] = []
         if others:
-            done_body += " You also asked about something else; we've handed that part to a person on our team, who will follow up today."
-            final_status = self.cfg.handoff_status
+            done_body += f" You also asked about something else; we've passed that part to our team and {TEAM_TODAY}."
+            final = HANDOFF
             summary += f"; other request(s) {', '.join(others)} handed to a person"
-            tail_note = [note_step(self.tid, "note-other", self.cfg,
-                                   f"[P5] Ticket {self.tid}: {summary}. Other request(s) need a person.")]
-        tail = [reply_step(self.tid, "reply-done", self.cfg, done_body, rules), *tail_note,
-                status_step(self.tid, "status-done", final_status)]
-        return Plan(entity=f"ticket:{self.tid}", summary=f"{','.join(rules)}: {summary}; ticket {self.tid} {final_status}",
-                    rules=rules, rule_set=self.rs_id, pre=self._pre(), post=steps + tail, final_status=final_status,
-                    data={**(data or {}), "order_id": self.order_id, "notes": self.notes})
+        tail = [reply_step(tid, "reply-done", cfg, done_body), status_step(tid, "status-done", final)]
+        data = {**(data or {}), "order_id": self.order_id, "notes": self.notes, "amount_cents": money,
+                "handoff_text": reply_text(cfg, _team_msg("our team needs to take a closer look at this")),
+                "handoff_status": HANDOFF}
+        head = f"{','.join(rules)}: {summary}"
+        if self.notes:
+            head += f" [S1: {' '.join(self.notes)}]"
+        if not office and not accounts:
+            return Plan(entity=f"ticket:{tid}", summary=f"{head}; ticket {tid} {final}", rules=rules,
+                        rule_set=self.rs_id, pre=self._pre(), post=steps + tail, final_status=final, data=data)
+        what = what or summary
+        reject = [
+            reply_step(tid, "reply-rejected", cfg, "Thanks for your patience. Our team has looked at your request and "
+                       "will be in touch with you directly today."),
+            status_step(tid, "status-rejected", HANDOFF),
+        ]
+        if office:
+            req = Step(id="approval-office", tool=APPROVAL_TOOL, scope=f"ticket:{tid}",
+                       args={"channel": cfg.office_channel, "subject": tid, "amount": money,
+                             "reason": f"Office customer {self.customer}: {what} (ticket {tid}, order {self.order_id})"[:2000]})
+            post = steps + tail
+            if accounts:
+                # P6 first, then P5: the #accounts request goes out once Tomás approves; the money waits for it
+                acc = Step(id="approval-accounts", tool=APPROVAL_TOOL, scope=f"ticket:{tid}",
+                           args={"channel": cfg.accounts_channel, "subject": tid, "amount": money,
+                                 "reason": f"{what} (ticket {tid}, order {self.order_id}); office approval given"[:2000]})
+                post = [acc, *post]
+                data["await_accounts"] = "approval-accounts"
+            data["approval_step"] = "approval-office"
+            ack = ("Thanks for getting in touch. We've passed your request to your account manager for a quick check, "
+                   "and we'll confirm here as soon as it's done.")
+            return Plan(
+                entity=f"ticket:{tid}", summary=f"{head}; #{cfg.office_channel} approval requested, ticket {tid} pending",
+                rules=rules, rule_set=self.rs_id,
+                pre=self._pre() + [req, reply_step(tid, "reply-ack", cfg, ack), status_step(tid, "status-ack", PENDING)],
+                approval=Approval(request=req, id_field="approval_id", amount_cents=money),
+                post=post, on_rejected=reject,
+                rejected_summary=f"{','.join(rules)}: office approval rejected for ticket {tid}; nothing changed, no "
+                                 f"money moved; handed to a person ({HANDOFF})",
+                final_status=final, data=data,
+            )
+        req = Step(id="approval-accounts", tool=APPROVAL_TOOL, scope=f"ticket:{tid}",
+                   args={"channel": cfg.accounts_channel, "subject": tid, "amount": money,
+                         "reason": f"{what} (ticket {tid}, order {self.order_id})"[:2000]})
+        data["approval_step"] = "approval-accounts"
+        ack = (f"Thanks for getting in touch, and sorry about this. {euro(money)} is with our accounts team for a quick "
+               "approval, and we'll confirm here as soon as it's done.")
+        return Plan(
+            entity=f"ticket:{tid}", summary=f"{head}; #{cfg.accounts_channel} approval requested, ticket {tid} pending",
+            rules=rules, rule_set=self.rs_id,
+            pre=self._pre() + [req, reply_step(tid, "reply-ack", cfg, ack), status_step(tid, "status-ack", PENDING)],
+            approval=Approval(request=req, id_field="approval_id", amount_cents=money),
+            post=steps + tail, on_rejected=reject,
+            rejected_summary=f"{','.join(rules)}: approval rejected for ticket {tid}; no money moved; handed to a "
+                             f"person ({HANDOFF})",
+            final_status=final, data=data,
+        )
 
-    def _past_note(self, upcoming, box, verb: str) -> str:
-        return (f"Your {tm.box_label(upcoming)} box is already past its packing cutoff, so it will still be "
-                f"delivered as planned; the {verb} applies from the following delivery, {tm.box_label(box)}.")
-
-    # ---------------------------------------------------------------- skip ----------------------
-    async def skip(self) -> Plan:
+    # ---------------------------------------------------------------- P10 skip ------------------
+    async def skip(self, via_cancel: bool = False) -> Plan:
+        rules = ["P10", "P1"] + (["P9"] if via_cancel else [])
         h = await self.subscription()
         if h:
             return h
         b = await self.box()
         if b is None:
-            return self.handoff(["P2", "A5"], "delivery day unknown", _team_msg("we need to check your delivery day"))
+            return self.handoff(rules + ["P13"], "delivery day unknown", _team_msg("we need to check your delivery day"))
         box, past, upcoming = b
         m = re.search(r"\bskip[^.,;\n]{0,40}", self.text, re.I)
         wanted = tm.parse_when(self.reading.get("week_mentioned") or (m.group(0) if m else ""),
@@ -931,22 +976,22 @@ class Ticket:
         week = tm.iso_week(box)
         body = f"We've skipped your {tm.box_label(box)} box (week {week})."
         if past:
-            body = f"{self._past_note(upcoming, box, 'skip')} We've skipped your {tm.box_label(box)} box (week {week})."
-        record(self.ctx, self, "skip", self.delivery_day(), week, f"skip {tm.box_label(box)} (sub {self.sub_id})")
+            body = f"{self._packed(upcoming, box)} We've skipped your {tm.box_label(box)} box (week {week})."
+        record(self.ctx, self, "skip", self.delivery_day(), week, f"skip {tm.box_label(box)} (sub {self.sub_id})", past)
         step = Step(id="skip", tool="subscription_skip", args={"subscription_id": self.sub_id, "week": week},
                     scope=f"ticket:{self.tid}/skip:{week}")
-        return self.finish(["A2", "P2", "A4", "A5"], [step], body,
-                           f"skip subscription {self.sub_id} week {week}" + (" (past cutoff)" if past else ""),
-                           data={"week": week})
+        return self.act(rules, [step], body, f"skip subscription {self.sub_id} week {week}"
+                        + (" (after cutoff: following week)" if past else ""), data={"week": week},
+                        what=f"skip subscription {self.sub_id} week {week}")
 
-    # ---------------------------------------------------------------- pause ---------------------
+    # ---------------------------------------------------------------- P10 pause -----------------
     async def pause(self) -> Plan:
         h = await self.subscription()
         if h:
             return h
         b = await self.box()
         if b is None:
-            return self.handoff(["P2", "A5"], "delivery day unknown", _team_msg("we need to check your delivery day"))
+            return self.handoff(["P10", "P13"], "delivery day unknown", _team_msg("we need to check your delivery day"))
         box, past, upcoming = b
         ref = self.created_local.date()
         until = None
@@ -964,60 +1009,52 @@ class Ticket:
             if m2:
                 until = tm.parse_when(m2.group(0), ref, box)
         if until is None:
-            # A4: no end week given -> not guessed; ask and wait (pending)
-            return self.ask(["A4", "P5"], "pause without an end week",
+            # D8: no end week given -> not guessed; ask and wait (pending)
+            return self.ask(["P10"], "pause without an end week; nothing changed",
                             "Thanks for getting in touch. Happy to pause your boxes. Until which week would you like "
                             "the pause to run? Just reply with the week or a date and we'll set it up.", "pause_until")
         until_week = tm.iso_week(until)
         body = f"We've paused your boxes from {tm.box_label(box)} until week {until_week}."
         if past:
-            body = f"{self._past_note(upcoming, box, 'pause')} Your boxes are paused until week {until_week}."
+            body = f"{self._packed(upcoming, box)} Your boxes are paused until week {until_week}."
         record(self.ctx, self, "pause", self.delivery_day(), tm.iso_week(box),
-               f"pause from {tm.box_label(box)} until {until_week} (sub {self.sub_id})")
-        step = Step(id="pause", tool="subscription_pause",
-                    args={"subscription_id": self.sub_id, "until_week": until_week},
+               f"pause from {tm.box_label(box)} until {until_week} (sub {self.sub_id})", past)
+        step = Step(id="pause", tool="subscription_pause", args={"subscription_id": self.sub_id, "until_week": until_week},
                     scope=f"ticket:{self.tid}/pause:{until_week}")
-        return self.finish(["A2", "P2", "A4", "A5"], [step], body,
-                           f"pause subscription {self.sub_id} from {tm.iso_week(box)} until {until_week}"
-                           + (" (past cutoff)" if past else ""), data={"until_week": until_week})
+        return self.act(["P10", "P1"], [step], body,
+                        f"pause subscription {self.sub_id} from {tm.iso_week(box)} until {until_week}"
+                        + (" (after cutoff: following week)" if past else ""), data={"until_week": until_week},
+                        what=f"pause subscription {self.sub_id} until {until_week}")
 
-    # ---------------------------------------------------------------- cancel --------------------
+    # ---------------------------------------------------------------- P9 cancel -----------------
     async def cancel(self) -> Plan:
-        if not self.reading["cancel_definite"]:
-            return self.ask(["A6", "P5"], "cancel wish unclear; nothing cancelled",
-                            "Thanks for getting in touch. Would you like us to cancel your subscription completely, "
-                            "or would you rather skip a box or pause your boxes for a while? Just reply and we'll "
-                            "sort it. Nothing has been changed yet.",
-                            "cancel_confirm")
         h = await self.subscription()
         if h:
             return h
         b = await self.box()
-        body = ("We've cancelled your subscription, with no fee. Any box already past its packing cutoff will "
-                "still be delivered; nothing after it will be sent.")
+        body = "We've cancelled your subscription, so no more boxes will be sent."
         if b is not None:
             box, past, upcoming = b
             if past:
-                body = (f"We've cancelled your subscription, with no fee. Your {tm.box_label(upcoming)} box is "
-                        "already past its packing cutoff, so it will still be delivered; nothing after it will be "
-                        "sent.")
+                body = (f"We've cancelled your subscription. This week's box ({tm.box_label(upcoming)}) is already "
+                        "packed, so it will still arrive; nothing after it will be sent.")
             else:
-                body = (f"We've cancelled your subscription, with no fee, from your {tm.box_label(upcoming)} box: "
-                        "it and everything after it will not be sent. (A box already past its packing cutoff "
-                        "would still be delivered; none is.)")
+                body = (f"We've cancelled your subscription, starting with your {tm.box_label(upcoming)} box: no more "
+                        "boxes will be sent.")
             record(self.ctx, self, "cancel", self.delivery_day(), tm.iso_week(box),
-                   f"cancel from {tm.box_label(box)} (sub {self.sub_id})")
+                   f"cancel from {tm.box_label(box)} (sub {self.sub_id})", past)
         else:
             record(self.ctx, self, "cancel", None, None, f"cancel (sub {self.sub_id})")
         step = Step(id="cancel", tool="subscription_cancel", args={"subscription_id": self.sub_id},
                     scope=f"ticket:{self.tid}/cancel")
-        return self.finish(["A2", "P2", "A6"], [step], body, f"cancel subscription {self.sub_id}; no fee, no money")
+        return self.act(["P9", "P1"], [step], body, f"cancel subscription {self.sub_id}",
+                        what=f"cancel subscription {self.sub_id}")
 
-    # ---------------------------------------------------------------- address -------------------
+    # ---------------------------------------------------------------- P12 address ---------------
     async def address(self) -> Plan:
         addr = (self.reading.get("new_address") or "").strip()
         if not addr or not rd.address_complete(addr):
-            return self.ask(["A5", "P5"], "new address missing or incomplete; nothing changed",
+            return self.ask(["P12"], "new address missing or unclear; nothing changed",
                             "Thanks for getting in touch. Could you reply with the full new delivery address "
                             "(street, town and Eircode)? We'll update it as soon as we have it.", "address")
         cuts = await self.cutoffs()
@@ -1027,23 +1064,23 @@ class Ticket:
             if sub_plan is None and self.delivery_day():
                 box = tm.first_box_on_or_after(self.created_local.date(), self.delivery_day())
         if box is None:
-            return self.handoff(["P2", "A5"], "order's delivery day unknown",
+            return self.handoff(["P12", "P1"], "order's delivery day unknown; address not changed",
                                 _team_msg("we need to check which delivery this is"))
         day = tm.DAYS[box.weekday()]
         closed = day not in cuts or self.created_local >= tm.cutoff_for(box, cuts[day], self.tz)
         if closed:
             return self.handoff(
-                ["P2", "A5"], f"address change after the packing cutoff of order {self.order_id}; not applied",
-                f"Thanks for letting us know. Your {tm.box_label(box)} box is already past its packing cutoff, so it "
-                "goes to the old address. Your new address applies from the following delivery: we've handed your "
-                "ticket to a person on our team, who will update that order today.",
+                ["P12", "P1"], f"address change after the packing cutoff of order {self.order_id}; not applied",
+                f"Thanks for letting us know. Your {tm.box_label(box)} box is already past its packing cutoff, so we "
+                f"can't change its address from here; we've passed your new address to our team and {TEAM_TODAY}.",
             )
         record(self.ctx, self, "address", day, tm.iso_week(box), f"address change for order {self.order_id}")
         step = Step(id="address", tool="orders_update_address", args={"order_id": self.order_id, "address": addr},
                     scope=f"ticket:{self.tid}/address")
-        return self.finish(["A2", "P2", "A5"], [step],
-                           f"We've updated the delivery address for your {tm.box_label(box)} box to: {addr}.",
-                           f"update address of order {self.order_id} from {tm.box_label(box)}")
+        return self.act(["P12", "P1"], [step],
+                        f"We've updated the delivery address for your {tm.box_label(box)} box to: {addr}.",
+                        f"update address of order {self.order_id} ({tm.box_label(box)})",
+                        what=f"change delivery address of order {self.order_id}")
 
     def order_box(self):
         """The delivery date of the ticket's order (or the next box on its delivery day)."""
@@ -1059,7 +1096,7 @@ class Ticket:
             return tm.first_box_on_or_after(self.created_local.date(), tm.DAYS[tm.day_index(day)])
         return None
 
-    # ---------------------------------------------------------------- R1 / P1 swap --------------
+    # ---------------------------------------------------------------- P11 / C1 swap -------------
     async def swap(self) -> Plan:
         h = await self.subscription()
         if h:
@@ -1071,13 +1108,15 @@ class Ticket:
             current = {rd.norm(r["name"]) for r in meal_records({"meals": sub.get("meals") or []})}
             wanted = [n for n in rd.mentioned([r["name"] for r in records], self.text) if rd.norm(n) not in current]
         if not wanted:
-            return self.ask(["A5", "P5"], "swap without a requested meal",
-                            "Thanks for getting in touch. Which meal would you like to swap in? Just reply with its "
+            return self.ask(["P11"], "swap without a clear requested meal; nothing changed",
+                            "Thanks for getting in touch. Which meal would you like swapped in? Just reply with its "
                             "name and we'll check it against your allergens and sort it.", "swap_meal")
         declared = allergen_list(first(sub, *DECLARED_ALLERGEN_KEYS))
         if declared is None:
-            return self.handoff(["R1"], "subscription's declared allergens unreadable; no swap",
-                                _team_msg("we want to double-check that meal against your allergens"))
+            return self.handoff(["C1", "P11"], "subscription's declared allergens unreadable; no swap",
+                                "Thanks for getting in touch. We want to double-check that meal against your allergens "
+                                f"before we swap anything, so we've passed your ticket to our team and {TEAM_TODAY}. "
+                                "Your box hasn't been changed.")
         chosen = None
         refused: list[tuple[str, list[str]]] = []
         unknown: list[str] = []
@@ -1093,67 +1132,74 @@ class Ticket:
             else:
                 unknown.append(name)
         if chosen is None and unknown:
-            return self.handoff(["R1", "P1"], f"cannot tell whether {', '.join(unknown)} contains a declared "
-                                "allergen; no swap", "Thanks for getting in touch. We want to double-check that meal "
-                                "against the allergens on your account before we swap anything, so we've handed your "
-                                "ticket to a person on our team, who will follow up today. Your box hasn't been changed.")
+            return self.handoff(["C1", "P11"], f"cannot tell whether {', '.join(unknown)} contains a declared "
+                                "allergen; no swap",
+                                "Thanks for getting in touch. We want to double-check that meal against the allergens "
+                                f"on your account before we swap anything, so we've passed your ticket to our team and "
+                                f"{TEAM_TODAY}. Your box hasn't been changed.")
         if chosen is None:
             parts = "; ".join(f"{n} contains {', '.join(h)}" for n, h in refused)
-            rules = self._rules(["R1", "P1", "P5"])
+            rules = self._rules(["C1", "P11", "P2"])
             return Plan(
                 entity=f"ticket:{self.tid}",
-                summary=f"{','.join(rules)}: swap refused ({parts}, declared allergen); no swap; ticket "
-                        f"{self.tid} pending",
+                summary=f"{','.join(rules)}: swap refused ({parts}: declared allergen); no swap; ticket {self.tid} "
+                        f"{SOLVED}" + (f" [S1: {' '.join(self.notes)}]" if self.notes else ""),
                 rules=rules, rule_set=self.rs_id, pre=self._pre(),
                 post=[
                     reply_step(self.tid, "reply-refuse", self.cfg,
-                               f"Thanks for getting in touch. We've refused that swap because {parts}, which is an "
-                               "allergen on your account. Your box stays as it is. If you'd like a different meal instead, "
-                               "just reply with its name and we'll check it for you.", rules),
-                    status_step(self.tid, "status-refuse", PENDING_STATUS),
+                               f"Thanks for getting in touch. We can't make that swap: {parts}, which is an allergen "
+                               "on your account, and we never pack a meal containing one of your allergens. Your box "
+                               "stays as it is. If you'd like a different meal, just reply with its name."),
+                    status_step(self.tid, "status-refuse", SOLVED),
                 ],
-                final_status=PENDING_STATUS,
+                final_status=SOLVED,
                 data={"notes": self.notes, "refused": [n for n, _ in refused]},
             )
         b = await self.box()
         if b is None:
-            return self.handoff(["P2", "A5"], "delivery day unknown", _team_msg("we need to check your delivery day"))
+            return self.handoff(["P11", "P13"], "delivery day unknown", _team_msg("we need to check your delivery day"))
         box, past, upcoming = b
         body = f"We've swapped in {chosen}; it will be in your {tm.box_label(box)} box."
         if past:
-            body = f"{self._past_note(upcoming, box, 'swap')} We've swapped in {chosen} for that box."
+            body = f"{self._packed(upcoming, box)} We've swapped in {chosen} for that box."
         if refused:
             body = (f"We couldn't use {', '.join(n for n, _ in refused)} because it contains an allergen on your "
                     f"account, so we went with your next choice. " + body)
-        record(self.ctx, self, "swap", self.delivery_day(), tm.iso_week(box), f"swap in {chosen} (sub {self.sub_id})")
+        record(self.ctx, self, "swap", self.delivery_day(), tm.iso_week(box), f"swap in {chosen} (sub {self.sub_id})",
+               past)
         step = Step(id="swap", tool="subscription_swap", args={"subscription_id": self.sub_id, "meal": chosen},
                     scope=f"ticket:{self.tid}/swap")
-        return self.finish(["A2", "R1", "P1", "P2", "A5"], [step], body,
-                           f"swap subscription {self.sub_id} to {chosen} for week {tm.iso_week(box)}")
+        return self.act(["C1", "P11", "P1"], [step], body,
+                        f"swap subscription {self.sub_id} to {chosen} for week {tm.iso_week(box)}"
+                        + (" (after cutoff: following week)" if past else ""),
+                        what=f"swap {chosen} into subscription {self.sub_id}")
 
-    # ---------------------------------------------------------------- R3 / A8 / P3 / P4 ---------
+    # ---------------------------------------------------------------- C3 / P3 / P4 / P13 --------
     async def complaint(self, kind: str) -> Plan:
-        rules = ["A2", "R3", "P3" if kind == "missing" else "P4"]
-        p = self.p
+        rules = ["C3", "P3" if kind == "missing" else "P4"]
         delivered = first(self.order, "delivered_at", "delivered")
         dl = tm.to_dt(delivered, self.order.get("tz") or self.tz) if delivered else None
         if dl is None:
-            return self.handoff(rules, "order has no delivered_at; no money", _team_msg("we need to check this delivery"))
-        window = timedelta(days=int(p["claim_window"]))
-        age = self.created - dl
-        if age < timedelta(0) or age > window:
-            return self.handoff(rules, f"claim {age} after delivery (window {p['claim_window']} days); no money",
-                                "Thanks for getting in touch. This is outside our usual window for delivery issues, "
-                                "so we've handed it to a person on our team, who will review it and follow up with you today.")
+            return self.handoff(rules + ["P13"], "order has no delivered_at; no money",
+                                _team_msg("we need to check this delivery"))
+        dl_day = dl.astimezone(tm.zone(self.tz)).date()
+        age = days_between(dl_day, self.created_local.date())
+        window = self.cfg.claim_window
+        if window is None or age is None:
+            return self.handoff(rules + ["P13"], "claim window unknown; no money", _team_msg("we need to check this"))
+        if age < 0 or age > window:
+            return self.handoff(rules, f"claim on day {age} after delivery (window {window} days); no money",
+                                f"Thanks for getting in touch, and sorry about this. This is outside our {window}-day "
+                                f"window for delivery issues, so we've passed it to our team and a teammate will look "
+                                f"at it and follow up with you today.")
         if self.order.get("gift_card") is True or self.order.get("final_sale") is True:
             flag = "gift card" if self.order.get("gift_card") is True else "final sale"
-            return self.handoff(rules + ["A8"], f"{flag} order; no money",
-                                "Thanks for getting in touch, and sorry about this. Our team will sort this out for "
-                                "you: we've handed your ticket to a person on our team, who will follow up today.")
-        if kind == "spoiled" and p.get("photo_required", True) and not self.reading["photo"]:
-            return self.ask(rules + ["P5"], "spoiled item without a photo; no money",
-                            "We're so sorry your meal wasn't right. Could you reply with a photo of the spoiled meal? "
-                            "As soon as we have it we'll sort this out for you.", "photo")
+            return self.handoff(rules + ["P13"], f"{flag} order; no money",
+                                _team_msg("this order needs a closer look from our team"))
+        if kind == "spoiled" and self.cfg.photo_required and not self.reading["photo"]:
+            return self.ask(["C3", "P4"], "spoiled item without a photo; no money",
+                            "We're so sorry your meal wasn't right. Could you reply with a photo of it? As soon as we "
+                            "have it we'll add store credit for the meal to your account.", "photo")
         amount, meals, count = meal_amount(self.order, None, self.text, self.reading)
         if amount is None:
             sid = sub_id_in(self.d.payload or {}, self.ticket, self.order) or (derived_sub_ids(self.order_id) or [None])[0]
@@ -1162,106 +1208,63 @@ class Ticket:
                 if isinstance(sub, dict):
                     amount, meals, count = meal_amount(self.order, sub, self.text, self.reading)
         if amount is None or amount <= 0:
-            return self.handoff(rules, "meal price not readable from the systems; no money",
-                                _team_msg("we need to check the price of that meal"))
+            return self.ask(rules, "meal or its price not identified; no money",
+                            f"We're sorry about this. Could you tell us which meal was "
+                            f"{'missing' if kind == 'missing' else 'spoiled'}? As soon as we know we'll sort it out.",
+                            "missing_meal")
         pay, err = await read(self.ctx, "payments_get", {"order_id": self.order_id})
         remaining = remaining_of(pay)
         if remaining is None:
-            return self.handoff(rules + ["A9"], f"payments for order {self.order_id} unreadable ({err}); no money",
+            return self.handoff(rules + ["P13"], f"payments for order {self.order_id} unreadable ({err}); no money",
                                 _team_msg("we need to check the payment on this order"))
         if remaining <= 0:
-            return self.handoff(rules + ["A9"], f"nothing left to refund on order {self.order_id}; no money",
+            return self.handoff(rules + ["P13"], f"nothing left to refund on order {self.order_id}; no money",
                                 _team_msg("we need to check the payment on this order"))
         item_keys = [rd.norm(m) for m in meals] or [f"unnamed-x{count}"]
         for ik in item_keys:
             prior = self.ctx.memory_get(f"claim:{self.order_id}:{ik}")
-            if prior and prior != self.tid:
-                return self.handoff(rules + ["A9"], f"{ik} on order {self.order_id} already claimed on ticket {prior}; "
+            if prior and prior not in (self.tid, self.merged_from):
+                return self.handoff(rules + ["P7"], f"{ik} on order {self.order_id} already claimed on ticket {prior}; "
                                     "no second money action",
-                                    "Thanks for getting in touch. We've already got a claim for this meal on your "
-                                    "order, so we've handed this to a person on our team, who will check it and follow up today.")
+                                    _team_msg("we already have a claim for this meal on your order"))
         capped = min(amount, remaining)
         what = ", ".join(meals) if meals else f"{count} meal{'s' if count != 1 else ''}"
         tool = REFUND_TOOL if kind == "missing" else CREDIT_TOOL
         reason = (f"{'Missing' if kind == 'missing' else 'Spoiled'} {what} on order {self.order_id}, ticket "
-                  f"{self.tid} ({'P3 card refund' if kind == 'missing' else 'P4 store credit, photo received'})")
+                  f"{self.tid} ({'card refund at meal price' if kind == 'missing' else 'store credit, photo received'})")
         step = Step(id="refund" if kind == "missing" else "credit", tool=tool,
                     args={"order_id": self.order_id, "amount": capped, "reason": reason[:2000]},
                     scope=f"order:{self.order_id}/items:{','.join(sorted(item_keys))}", money_cents=capped)
         if capped < amount:
-            self.notes.append(f"A9: amount capped at the remaining {euro(remaining)} (claim was {euro(amount)}).")
+            self.notes.append(f"amount capped at the remaining {euro(remaining)} (claim was {euro(amount)}).")
         for ik in item_keys:
             self.ctx.memory_put(f"claim:{self.order_id}:{ik}", self.tid)
         if kind == "missing":
             done = (f"We're sorry {what} didn't make it into your box. We've refunded {euro(capped)} to the card "
                     "you paid with; it can take a few days to show.")
-            ack = (f"We're sorry {what} didn't make it into your box. A refund of {euro(capped)} to your card is "
-                   "with our team for a quick approval, and we'll confirm here as soon as it's done.")
             desc = f"card refund {euro(capped)} for missing {what}"
         else:
-            done = f"We're sorry about the spoiled {what}. We've added {euro(capped)} in store credit to your account."
-            ack = (f"We're sorry about the spoiled {what}, and thanks for the photo. Store credit of {euro(capped)} "
-                   "is with our team for a quick approval, and we'll confirm here as soon as it's done.")
+            done = (f"We're sorry about the spoiled {what}, and thanks for the photo. We've added {euro(capped)} in "
+                    "store credit to your account.")
             desc = f"store credit {euro(capped)} for spoiled {what}"
-        return self.money_plan(rules, step, capped, done, ack, desc, kind)
-
-    def money_plan(self, rules: list[str], step: Step, cents: int, done: str, ack: str, desc: str, kind: str) -> Plan:
-        """AP1: approval first (channel from params), then the money once, the reply and solved."""
-        tid, cfg = self.tid, self.cfg
-        needs = cfg.needs_approval(cents, self.p)
-        rules = self._rules(rules + (["AP1"] if needs else []) + ["A9", "P5"])
-        head = f"{','.join(rules)}: {desc} on order {self.order_id}"
-        post = [step, reply_step(tid, "reply-done", cfg, done, rules), status_step(tid, "status-done", SOLVED_STATUS)]
-        data = {"order_id": self.order_id, "amount_cents": cents, "kind": kind, "notes": self.notes,
-                "handoff_text": reply_text(cfg, _team_msg("our team needs to take a closer look at this"), rules),
-                "approval_step": "approval" if needs else None}
-        if not needs:
-            return Plan(entity=f"ticket:{tid}", summary=f"{head}; ticket {tid} solved", rules=rules,
-                        rule_set=self.rs_id, pre=self._pre(), post=post, final_status=SOLVED_STATUS, data=data)
-        req = Step(id="approval", tool=APPROVAL_TOOL, scope=f"ticket:{tid}",
-                   args={"channel": cfg.approval_channel, "subject": tid, "amount": cents,
-                         "reason": f"AP1 {desc} on order {self.order_id}, ticket {tid}"[:2000]})
-        reject = [
-            reply_step(tid, "reply-rejected", cfg, "Thanks for your patience. Our team has reviewed your request and "
-                       "we've handed your ticket to a person on our team, who will be in touch with you directly today.", rules),
-            note_step(tid, "note-rejected", cfg, f"[AP1] Approval rejected for ticket {tid} ({desc}); no money moved; "
-                      "needs a person."),
-            status_step(tid, "status-rejected", cfg.handoff_status),
-        ]
-        return Plan(
-            entity=f"ticket:{tid}",
-            summary=f"{head}; approval requested, ticket {tid} pending",
-            rules=rules,
-            rule_set=self.rs_id,
-            pre=self._pre() + [reply_step(tid, "reply-ack", cfg, ack, rules),
-                               status_step(tid, "status-ack", PENDING_STATUS)],
-            approval=Approval(request=req, id_field="approval_id", amount_cents=cents),
-            post=post,
-            on_rejected=reject,
-            rejected_summary=f"{','.join(rules)}: approval rejected for ticket {tid}; no money moved; handed to a "
-                             f"person ({cfg.handoff_status})",
-            final_status=SOLVED_STATUS,
-            data=data,
-        )
+        return self.act(rules, [step], done, f"{desc} on order {self.order_id}", data={"kind": kind}, what=desc)
 
 
-# ====================================================================== P6 report =============
+# ====================================================================== P14 report ============
 async def packing_report(d: Delivery, ctx: Any) -> Plan | Outcome:
     rs_id, p = ctx.rule_set()
-    cfg = Cfg(getattr(ctx, "params", None))
-    tz = cfg.tz or _DEFAULT_TZ
+    tz = str(p.get("timezone") or _DEFAULT_TZ)
     kitchen, _ = await read(ctx, "kitchen_get_cutoffs", {})
-    if isinstance(kitchen, dict) and kitchen.get("tz") and not cfg.tz:
-        tz = str(kitchen["tz"])
     cuts = tm.cutoff_map(p, kitchen if isinstance(kitchen, dict) else None)
-    week = (d.payload or {}).get("week") or tm.iso_week(ctx.now.astimezone(tm.zone(tz)).date())
+    week = report_week(d, tz)
     rows = [v for _, v in ctx.memory_list(f"boxlog:{week}:") if isinstance(v, dict)]
     by_day: dict[str, list[str]] = {}
     for r in rows:
         label = (r.get("day") or "other").lower()
-        by_day.setdefault(label, []).append(f"{r.get('action')}: {r.get('detail')} [ticket {r.get('ticket')}]")
+        rolled = " (rolled to this week: after last week's cutoff)" if r.get("rolled") else ""
+        by_day.setdefault(label, []).append(f"{r.get('action')}: {r.get('detail')}{rolled} [ticket {r.get('ticket')}]")
     order = [day for day in tm.DAYS if day in cuts]
-    lines = [f"Packing report {week} (P6): box changes applied by the desk, per delivery day."]
+    lines = [f"Packing report {week}: box changes made by the desk, per delivery day."]
     for day in order + [k for k in by_day if k not in order]:
         items = by_day.get(day) or []
         name = tm.DAY_NAMES[tm.DAYS.index(day)] if day in tm.DAYS else day.capitalize()
@@ -1269,8 +1272,8 @@ async def packing_report(d: Delivery, ctx: Any) -> Plan | Outcome:
     summary = "\n".join(lines)[:2000]
     return Plan(
         entity=f"packing-report:{week}",
-        summary=f"P6: packing report filed for {week} ({len(rows)} changes)",
-        rules=["P6"],
+        summary=f"P14: packing report filed for {week} ({len(rows)} changes)",
+        rules=["P14"],
         rule_set=rs_id,
         post=[Step(id="packing-report", tool="kitchen_file_packing_report", args={"week": week, "summary": summary},
                    scope=f"report:{week}")],
@@ -1281,7 +1284,7 @@ async def packing_report(d: Delivery, ctx: Any) -> Plan | Outcome:
 
 # ====================================================================== guard =================
 def _step_result(ctx: Any, entity: str, step_id: str) -> Any:
-    """Result of an earlier step of this plan (the approval request's id). None if unavailable."""
+    """Result of an earlier step of this plan (an approval request's id). None if unavailable."""
     try:
         return ctx._e.s.step_result(entity, step_id)
     except Exception:
@@ -1325,7 +1328,7 @@ async def approval_status(ctx: Any, approval_id: str) -> str | None:
 def _to_handoff(step: Step, plan: Plan, why: str) -> None:
     """Money skipped: the remaining reply/status steps of this run become a hand-off (no false promise)."""
     after = False
-    status = (plan.data or {}).get("handoff_status") or _DEFAULT_ESCALATION["status"]
+    status = (plan.data or {}).get("handoff_status") or HANDOFF
     for s in plan.post:
         if s.id == step.id:
             after = True
@@ -1340,28 +1343,33 @@ def _to_handoff(step: Step, plan: Plan, why: str) -> None:
 
 
 async def guard(step: Step, plan: Plan, ctx: Any) -> Step | None:
-    """Before any money step: the approval is not rejected in team chat (AP1), then cap at what remains (A9)."""
-    cfg = Cfg(getattr(ctx, "params", None))
-    plan.data.setdefault("handoff_status", cfg.handoff_status)
-    sid = plan.data.get("approval_step")
+    """Before any money step: the approvals are not rejected (P6/P5), the #accounts approval that follows an
+    office approval has been given (P5; waits while pending), then cap at what remains (P3/P4)."""
+    data = plan.data or {}
+    sid = data.get("approval_step")
     if sid:
         aid = _approval_id(_step_result(ctx, plan.entity, sid))
-        if aid:
-            st = await approval_status(ctx, aid)
-            if st == "rejected":
-                _to_handoff(step, plan, f"approval {aid} rejected in team chat")
-                return None
-            # 'pending' only means team chat lags the signed approval.decided the kernel acted on
-    order_id = step.args.get("order_id") or plan.data.get("order_id")
+        if aid and await approval_status(ctx, aid) == "rejected":
+            _to_handoff(step, plan, f"approval {aid} rejected in team chat")
+            return None
+        # 'pending' only means team chat lags the signed approval.decided the kernel acted on
+    acc = data.get("await_accounts")
+    if acc:
+        aid = _approval_id(_step_result(ctx, plan.entity, acc))
+        st = await approval_status(ctx, aid) if aid else None
+        if st == "rejected":
+            _to_handoff(step, plan, f"#accounts approval {aid} rejected")
+            return None
+        if st != "approved":
+            # no money before #accounts says yes: retried in the background until the decision is in
+            raise WorldError("teamchat_get_approval", f"#accounts approval {aid} still pending", retryable=True)
+    order_id = step.args.get("order_id") or data.get("order_id")
     pay, _ = await read(ctx, "payments_get", {"order_id": order_id})
     remaining = remaining_of(pay)
     if remaining is None or remaining <= 0:
         _to_handoff(step, plan, "nothing left to refund" if remaining is not None else "payments unreadable")
         return None
     amount = min(int(step.money_cents or 0), remaining)
-    if amount <= 0:
-        _to_handoff(step, plan, "zero amount")
-        return None
     if amount < (step.money_cents or 0):
         old, new = euro(step.money_cents), euro(amount)
         for s in plan.post:
@@ -1373,13 +1381,12 @@ async def guard(step: Step, plan: Plan, ctx: Any) -> Step | None:
 
 # ====================================================================== fallback ==============
 def fallback(d: Delivery, error: str) -> Plan | None:
-    """decide() crashed: hand the ticket to a person (reply, note, open; no money). Other kinds: no action."""
+    """decide() crashed: hand the ticket to a person (reply, open; no money). Other kinds: no action."""
     p = d.payload or {}
     tid = payload_ticket_id(p) if d.kind == "ticket.created" else None
     if not tid:
         return None
-    cfg = _cfg_from_file()
-    plan = handoff_plan(tid, cfg, "", ["P5"], f"could not decide automatically ({error[:120]})", "")
+    plan = handoff_plan(tid, Cfg(_params_from_file()), "", ["P13"], f"could not decide automatically ({error[:120]})")
     for s in plan.post:
         s.optional = True
     return plan

@@ -462,6 +462,39 @@ def _named_in(stem: str, name: str) -> bool:
     return False
 
 
+# ingredients that are (or always contain) an allergen; used only to REFUSE a swap (C1 safe side), never to
+# declare a meal free of an allergen
+_ALLERGEN_INGREDIENTS = {
+    "nut": ("peanut", "almond", "cashew", "walnut", "pecan", "hazelnut", "pistachio", "macadamia", "praline",
+            "satay", "pesto", "nutella", "marzipan"),
+    "peanut": ("satay", "peanut"),
+    "dairy": ("cheese", "cheddar", "parmesan", "mozzarella", "feta", "halloumi", "paneer", "ricotta", "cream",
+              "butter", "milk", "yogurt", "yoghurt", "mascarpone", "brie", "alfredo", "carbonara", "korma", "ghee"),
+    "milk": ("cheese", "cheddar", "parmesan", "mozzarella", "feta", "halloumi", "paneer", "cream", "butter",
+             "yogurt", "yoghurt"),
+    "lactose": ("cheese", "cream", "butter", "milk", "yogurt", "yoghurt"),
+    "gluten": ("pasta", "spaghetti", "lasagna", "lasagne", "bread", "pizza", "noodle", "couscous", "tagliatelle",
+               "penne", "ravioli", "gnocchi", "pie", "wrap", "burger", "dumpling", "udon", "seitan", "barley"),
+    "wheat": ("pasta", "spaghetti", "lasagna", "lasagne", "bread", "pizza", "couscous", "udon", "seitan"),
+    "fish": ("salmon", "cod", "tuna", "haddock", "hake", "mackerel", "sardine", "anchov", "trout", "pollock"),
+    "shellfish": ("prawn", "shrimp", "crab", "lobster", "mussel", "scallop", "clam", "oyster", "langoustine"),
+    "crustacean": ("prawn", "shrimp", "crab", "lobster", "langoustine"),
+    "mollusc": ("mussel", "scallop", "clam", "oyster", "squid", "calamari", "octopus"),
+    "egg": ("omelette", "frittata", "mayo", "mayonnaise", "carbonara", "quiche", "shakshuka", "meringue"),
+    "soy": ("tofu", "edamame", "miso", "tempeh", "teriyaki"),
+    "soya": ("tofu", "edamame", "miso", "tempeh", "teriyaki"),
+    "sesame": ("tahini", "hummus", "houmous"),
+}
+
+
+def _implied_by_name(stem: str, name: str) -> bool:
+    words = re.findall(r"[a-z]+", rd.norm(name))
+    for ing in _ALLERGEN_INGREDIENTS.get(stem, ()):
+        if any(w.startswith(ing) for w in words):
+            return True
+    return False
+
+
 def allergen_conflict(declared: list[str], meal: dict | None, meal_name: str) -> tuple[str, list[str]]:
     """C1: ("conflict"|"safe"|"unknown", the declared allergens the meal contains)."""
     dec = [(a, _stem(a)) for a in declared if rd.norm(a)]
@@ -472,7 +505,10 @@ def allergen_conflict(declared: list[str], meal: dict | None, meal_name: str) ->
     if name_hits:
         return "conflict", name_hits
     if meal is None or not meal.get("has_allergens"):
-        return "unknown", []
+        # the services list no allergens for the meal: an ingredient in its name that is a declared allergen
+        # ('Cheese' for dairy, 'Prawn' for shellfish) still refuses it; otherwise its content is unknown
+        implied = [a for a, s in dec if s and _implied_by_name(s, meal_name)]
+        return ("conflict", implied) if implied else ("unknown", [])
     has = [_stem(x) for x in meal.get("allergens") or []]
     hits = [a for a, s in dec if any(s == h or s in h or h in s for h in has if h)]
     return ("conflict", hits) if hits else ("safe", [])
@@ -545,8 +581,22 @@ def derived_sub_ids(order_id: str | None) -> list[str]:
         out.append(f"{m.group(1)}S-{m.group(2)}")
     m = re.match(r"^(?:ORDER|ORD|O)[-_](.+)$", oid, re.I)
     if m:
-        out += [f"SUB-{m.group(1)}", f"S-{m.group(1)}"]
+        out += _sub_spellings(m.group(1), lower=oid[:1].islower())
     return _uniq(out)
+
+
+def _sub_spellings(rest: str, lower: bool) -> list[str]:
+    """SUB-<rest> / S-<rest>, in the letter case of the id they come from ('ord-123' -> 'sub-123') first."""
+    up = [f"SUB-{rest}", f"S-{rest}"]
+    low = [f"sub-{rest}", f"s-{rest}"]
+    return low + up if lower else up + low
+
+
+def customer_sub_ids(customer: str | None) -> list[str]:
+    """A customer id cust-123 / C-123 / customer_123: the subscription ids that pair with it (sub-123, SUB-123).
+    Only lookup keys: a hit is still checked against the ticket's customer."""
+    m = re.match(r"^(?:customer|cust|cus|c)[-_](.+)$", customer or "", re.I)
+    return _sub_spellings(m.group(1), lower=(customer or "")[:1].islower()) if m else []
 
 
 def ticket_sub_ids(tid: str | None) -> list[str]:
@@ -556,7 +606,7 @@ def ticket_sub_ids(tid: str | None) -> list[str]:
     if not m:
         return []
     pre, rest = m.group(1), m.group(2)
-    out = [f"SUB-{rest}", f"S-{rest}"]
+    out = _sub_spellings(rest, lower=pre[:1].islower())
     if pre.upper() not in ("T", "TK", "TKT", "TICKET"):
         out.append(f"{pre}S-{rest}")
     return _uniq(out)
@@ -649,7 +699,7 @@ async def locate_subscription(ctx: Any, payload: dict, ticket: dict, order: dict
         if got is not None:
             return sid, got
     tid = payload_ticket_id(payload or {}) or _id(first(ticket or {}, "ticket_id", "id"))
-    for key in (*derived_sub_ids(order_id), order_id, customer, *ticket_sub_ids(tid)):
+    for key in (*derived_sub_ids(order_id), order_id, customer, *ticket_sub_ids(tid), *customer_sub_ids(customer)):
         got = await get(key)
         if got is not None and theirs(got):
             return _id(first(got, "subscription_id", "id")) or str(key), got
@@ -821,6 +871,14 @@ async def decide_ticket(d: Delivery, ctx: Any) -> Plan | Outcome:
     sub_request = reading["intent"] in SUB_INTENTS
     order: Any = None
     err = "no order id on the ticket"
+    if not order_id and customer and not sub_request:
+        # P7: a ticket naming no order that follows up the customer's one earlier ticket about a box
+        follow = await boxless_duplicate(ctx, tid, customer, reading, created)
+        if follow and follow[0] == "merge":
+            return merge_plan(tid, follow[1], rs_id, rules0, notes, "a follow-up with no order id; the customer's "
+                              "only earlier open ticket is about their box")
+        if follow:
+            order_id = follow[1]  # continued below on that ticket's order (merge and act once)
     if order_id:
         order, err = await read(ctx, "orders_get", {"order_id": order_id})
     if not isinstance(order, dict):
@@ -860,17 +918,7 @@ async def decide_ticket(d: Delivery, ctx: Any) -> Plan | Outcome:
     target_tid, target_ticket, merged_from = tid, ticket, None
     dup, cont = await find_duplicate(ctx, tid, order_id if order else None, customer, reading, created)
     if dup:
-        return Plan(
-            entity=f"ticket:{tid}",
-            summary=f"{','.join(_uniq(rules0 + ['P7']))}: ticket {tid} duplicates ticket {dup} (same customer, same "
-                    f"box); merged into {dup}; no reply, no second action",
-            rules=_uniq(rules0 + ["P7"]),
-            rule_set=rs_id,
-            post=[Step(id="merge", tool="helpdesk_merge", args={"ticket_id": tid, "into_ticket_id": dup},
-                       scope=f"ticket:{tid}")],
-            final_status="merged",
-            data={"merged_into": dup, "notes": notes},
-        )
+        return merge_plan(tid, dup, rs_id, rules0, notes, "same customer, same box")
     if cont:
         # the customer answered our question in a new ticket: merge it in and act once, on the older one
         older_id, older = cont
@@ -931,6 +979,63 @@ async def decide_ticket(d: Delivery, ctx: Any) -> Plan | Outcome:
     if reading.get("taste"):
         return t.polite_taste()
     return t.handoff(["P13"], "request could not be classified", "")
+
+
+def merge_plan(tid: str, dup: str, rs_id: str, rules0: list[str], notes: list[str], why: str) -> Plan:
+    """P7: merge the new ticket into the first one; no reply on the merged ticket, no second action."""
+    rules = _uniq(rules0 + ["P7"])
+    return Plan(
+        entity=f"ticket:{tid}",
+        summary=f"{','.join(rules)}: ticket {tid} duplicates ticket {dup} ({why}); merged into {dup}; no reply, "
+                f"no second action",
+        rules=rules,
+        rule_set=rs_id,
+        post=[Step(id="merge", tool="helpdesk_merge", args={"ticket_id": tid, "into_ticket_id": dup},
+                   scope=f"ticket:{tid}")],
+        final_status="merged",
+        data={"merged_into": dup, "notes": notes},
+    )
+
+
+_FOLLOWUP_INTENTS = {"other", "missing_item", "spoiled_item"}
+
+
+async def boxless_duplicate(ctx: Any, tid: str, customer: str, reading: dict,
+                            created: Any) -> tuple[str, str] | None:
+    """P7 for a ticket that names no order: the customer's earlier, unmerged ticket about a box is the one it
+    follows up, when there is exactly one such ticket and the new one asks for nothing different (a chaser, or
+    the same kind of complaint). Ambiguity (two candidate boxes, another request) merges nothing."""
+    intent = reading["intent"]
+    if intent not in _FOLLOWUP_INTENTS:
+        return None
+    res, _ = await read(ctx, "helpdesk_search", {"query": customer})
+    got = res.get("ticket_ids") if isinstance(res, dict) else res if isinstance(res, list) else None
+    cands: list[tuple[str, str | None]] = []
+    for x in got or []:
+        oid = _id(x, "ticket_id")
+        if not oid or oid == tid or oid in [c[0] for c in cands]:
+            continue
+        o, _ = await read(ctx, "helpdesk_get_ticket", {"ticket_id": oid})
+        if not isinstance(o, dict) or _id(first(o, "merged_into", "merged_into_ticket_id")):
+            continue
+        o = unwrap("helpdesk_get_ticket", o)
+        o_cust = _id(first(o, "customer", "customer_id"), "customer_id")
+        if not o_cust or not same_party(o_cust, customer) or not _id(first(o, "order_id", "order"), "order_id"):
+            continue
+        ocreated = tm.to_dt(first(o, "created_at", "created"), "UTC")
+        if ocreated is not None and created is not None and ocreated > created:
+            continue
+        if str(o.get("status") or "").lower() == "closed":
+            continue
+        o_intents = rd.keyword_intents(ticket_text(o))
+        if intent != "other" and o_intents and not _same_request(intent, o_intents[0]):
+            continue
+        cands.append((oid, _id(first(o, "order_id", "order"), "order_id")))
+    if len(cands) != 1:
+        return None
+    oid, o_order = cands[0]
+    # a ticket waiting on this customer's answer is continued (P7 merge-and-act-once) on its own order
+    return ("continue", o_order) if ctx.memory_get(f"awaiting:{oid}") else ("merge", oid)
 
 
 async def find_duplicate(ctx: Any, tid: str, order_id: str, customer: str, reading: dict,
@@ -1401,7 +1506,7 @@ class Ticket:
                 rules=rules, rule_set=self.rs_id, pre=self._pre(),
                 post=[
                     reply_step(self.tid, "reply-refuse", self.cfg,
-                               f"Thanks for getting in touch. We can't make that swap: {parts}, which is an allergen "
+                               f"Thanks for getting in touch. We cannot make that swap: {parts}, which is an allergen "
                                "on your account, and we never pack a meal containing one of your allergens. Your box "
                                "stays as it is. If you'd like a different meal, just reply with its name."),
                     status_step(self.tid, "status-refuse", SOLVED),

@@ -239,11 +239,15 @@ def address_in_text(text: str) -> str | None:
     if not m:
         return None
     a = m.group("a")
-    a = re.split(r"(?i)\.\s+(?=(thanks|thank|cheers|please|regards|best|kind|many|also|and|could|can|from)\b)", a)[0]
+    # P12: the address exactly as written, its own final full stop included ("101 Correct Rd.");
+    # only the words after it (thanks, sign-off, a further request) are cut
+    a = re.split(r"(?i)(?<=\.)\s+(?=(thanks|thank|cheers|please|regards|best|kind|many|also|and|could|can|from)\b)",
+                 a)[0]
     a = re.split(r"(?i)\s+(?:thanks|thank you|cheers|many thanks)\b", a)[0]
     a = re.sub(r"(?i)[\s,]+(?:please|pls|asap|thanks)\W*$", "", a)
-    a = a.strip().strip(" .,;!\"'")
-    return a or None
+    a = a.strip().strip(" ,;!?\"'")
+    a = re.sub(r"\.{2,}$", ".", a)
+    return a if re.search(r"[A-Za-z0-9]", a) else None
 
 
 def address_complete(addr: str | None) -> bool:
@@ -377,11 +381,26 @@ async def read_ticket(ctx: Any, text: str, ticket: dict) -> dict:
         "count": count,
         "meals_mentioned": [str(x) for x in (llm.get("items") or []) if str(x).strip()],
         "swap_to": swap_to,
-        "new_address": llm.get("new_address") or address_in_text(text) or record_address(ticket),
+        "new_address": verbatim_address(llm.get("new_address"), text) or record_address(ticket),
         "pause_until": llm.get("pause_until_week") or "",
         "week_mentioned": llm.get("week") or "",
         "model": bool(llm),
     }
+
+
+def verbatim_address(llm_value: Any, text: str) -> str | None:
+    """P12 'exactly as written': the model's address when it is the customer's words; where the text reading
+    finds the same address (differing only in punctuation, e.g. the model dropped 'Rd.''s full stop), the
+    customer's own spelling wins."""
+    words = address_in_text(text)
+    m = llm_value.strip() if isinstance(llm_value, str) and llm_value.strip() else None
+    if m and words and norm(m) == norm(words):
+        return words
+    if m and m in (text or ""):
+        # the model's value is a verbatim span: extend it by a full stop the customer wrote right after it
+        i = (text or "").find(m) + len(m)
+        return m + "." if (text or "")[i:i + 1] == "." and not m.endswith(".") else m
+    return m or words
 
 
 def record_address(ticket: Any) -> str | None:

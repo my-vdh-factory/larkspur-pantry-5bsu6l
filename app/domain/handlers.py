@@ -291,44 +291,127 @@ def allergen_list(v: Any) -> list[str] | None:
     return None
 
 
+_NAME_KEYS = ("meal", "name", "title", "meal_name", "item", "dish", "recipe", "product", "description", "sku")
+_PRICE_MINOR_KEYS = ("price_cents", "unit_price_cents", "price_minor", "unit_amount", "amount_cents", "price",
+                     "unit_price", "meal_price", "meal_price_cents", "amount", "cost", "cost_cents")
+_PRICE_MAJOR_KEYS = ("price_eur", "price_euro", "price_euros", "unit_price_eur")
+_FEE_KINDS = ("fee", "delivery", "packing", "shipping", "discount", "tip", "surcharge", "voucher", "charge")
+_MEALISH = re.compile(r"meal|menu|item|line|box|option|catalog|dish|recipe|swap|content|product", re.I)
+
+
+def _meal_allergens(it: dict) -> tuple[bool, Any]:
+    """(the record states its allergens, the value). 'allergen-free'/'free_from' keys are not contents."""
+    for k in MEAL_ALLERGEN_KEYS:
+        if k in it:
+            return it.get(k) is not None, it.get(k)
+    for k, v in it.items():
+        kl = str(k).lower()
+        if "allerg" in kl and "free" not in kl and "declared" not in kl:
+            return v is not None, v
+    return False, None
+
+
+def _price_of(it: dict) -> int | None:
+    for k in _PRICE_MAJOR_KEYS:
+        if it.get(k) is not None:
+            return to_cents(it[k], "major")
+    v = first(it, *_PRICE_MINOR_KEYS)
+    return to_cents(v, "minor") if v is not None else None
+
+
+def _meal_rec(it: dict, key: str) -> dict | None:
+    kind = str(first(it, "kind", "type", "line_type") or "meal").lower()
+    if any(f in kind for f in _FEE_KINDS):
+        return None  # fee lines (delivery and packing) are not meals
+    name = first(it, *_NAME_KEYS)
+    if isinstance(name, dict):
+        name = first(name, "name", "title")
+    if name is None or isinstance(name, (list, bool)):
+        return None
+    has_all, alls = _meal_allergens(it)
+    qty = first(it, "qty", "quantity", "count")
+    return {
+        "name": str(name),
+        "price": _price_of(it),
+        "qty": int(qty) if isinstance(qty, int) and not isinstance(qty, bool) else None,
+        "has_allergens": has_all,
+        "allergens": allergen_list(alls) or [],
+        "source": key,
+    }
+
+
+def _scan_meals(v: Any, key: str, out: list[dict], depth: int) -> None:
+    if depth > 4:
+        return
+    v = _as_meal_list(v) if isinstance(v, dict) and not any(k in v for k in _NAME_KEYS) else v
+    if isinstance(v, dict):
+        rec = _meal_rec(v, key) if any(k in v for k in _NAME_KEYS) else None
+        if rec:
+            out.append(rec)
+        for k2, v2 in v.items():
+            if isinstance(v2, (list, dict)) and (_MEALISH.search(str(k2)) or isinstance(v2, list)):
+                _scan_meals(v2, f"{key}.{k2}", out, depth + 1)
+        return
+    if isinstance(v, list):
+        for it in v:
+            if isinstance(it, dict):
+                rec = _meal_rec(it, key)
+                if rec:
+                    out.append(rec)
+                for k2, v2 in it.items():
+                    if isinstance(v2, (list, dict)) and _MEALISH.search(str(k2)):
+                        _scan_meals(v2, f"{key}.{k2}", out, depth + 1)
+            elif isinstance(it, str) and "allerg" not in key.lower():
+                out.append({"name": it, "price": None, "qty": None, "has_allergens": False, "allergens": [],
+                            "source": key})
+
+
 def meal_records(*sources: Any) -> list[dict]:
-    """Meals named on a record (order lines, subscription meals/menu). Fee lines are skipped; prices are
-    minor units unless written with a decimal point ("14.00" is euros)."""
+    """Meals named on a record (order lines, subscription meals/menu, nested lists of meals). Fee lines are
+    skipped; prices are minor units unless written with a decimal point ("14.00" is euros)."""
     out: list[dict] = []
     for src in sources:
         if not isinstance(src, dict):
             continue
-        for key in MEAL_LIST_KEYS:
-            v = _as_meal_list(src.get(key))
-            if isinstance(v, dict) and isinstance(v.get("meals") or v.get("items"), list):
-                v = v.get("meals") or v.get("items")
-            if not isinstance(v, list):
-                continue
-            for it in v:
-                if isinstance(it, dict):
-                    if str(it.get("kind") or "meal").lower() != "meal":
-                        continue  # fee lines (delivery and packing) are not meals
-                    name = first(it, "meal", "name", "title", "meal_name", "item", "sku")
-                    if isinstance(name, dict):
-                        name = first(name, "name", "title")
-                    has_all = any(k in it for k in MEAL_ALLERGEN_KEYS)
-                    alls = first(it, *MEAL_ALLERGEN_KEYS)
-                    price = first(it, "price_cents", "price", "unit_price", "meal_price", "amount")
-                    qty = first(it, "qty", "quantity", "count")
-                    out.append(
-                        {
-                            "name": str(name) if name is not None else "",
-                            "price": to_cents(price, "minor") if price is not None else None,
-                            "qty": int(qty) if isinstance(qty, int) and not isinstance(qty, bool) else None,
-                            "has_allergens": has_all and (alls is not None),
-                            "allergens": allergen_list(alls) or [],
-                            "source": key,
-                        }
-                    )
-                elif isinstance(it, str):
-                    out.append({"name": it, "price": None, "qty": None, "has_allergens": False, "allergens": [],
-                                "source": key})
+        for key, v in src.items():
+            if key in MEAL_LIST_KEYS or (_MEALISH.search(str(key)) and isinstance(v, (list, dict))):
+                if key in DECLARED_ALLERGEN_KEYS:
+                    continue
+                _scan_meals(v, str(key), out, 0)
     return [r for r in out if r["name"]]
+
+
+def declared_allergens(sub: dict) -> list[str] | None:
+    """C1: the allergens the subscription declares (params allergen_source: orders_get_subscription.allergens);
+    also read from a nested customer/preferences record. None if the subscription states none at all."""
+    if not isinstance(sub, dict):
+        return None
+    v = first(sub, *DECLARED_ALLERGEN_KEYS)
+    if v is not None:
+        return allergen_list(v)
+    for k, val in sub.items():
+        kl = str(k).lower()
+        if "allerg" in kl and "free" not in kl and isinstance(val, (list, str)):
+            return allergen_list(val)
+    for k in ("customer", "preferences", "profile", "dietary", "diet", "account"):
+        inner = sub.get(k)
+        if isinstance(inner, dict):
+            got = declared_allergens(inner)
+            if got is not None:
+                return got
+    return None
+
+
+VAGUE_MEAL = re.compile(
+    r"^(?:(?:a|an|the|some|my|one|another|other|different|new|else|something|anything|whatever|"
+    r"meal|meals|dish|one of|them|it|that|this|else|option|choice|surprise|not sure|idk|"
+    r"thing|food|veg|veggie option|nicer|better|tastier)\b[\s,]*)+$", re.I)
+
+
+def vague_meal(name: str) -> bool:
+    """'something else', 'a different meal', 'another one': no meal named (P11 asks which meal)."""
+    n = rd.norm(name)
+    return not n or bool(VAGUE_MEAL.match(n)) or n.startswith(("something", "anything", "a different", "another"))
 
 
 def find_meal(records: list[dict], name: str | None) -> dict | None:
@@ -436,9 +519,65 @@ def remaining_of(pay: Any) -> int | None:
 
 
 def derived_sub_ids(order_id: str | None) -> list[str]:
-    """Order ids look like LRO-3; the same box's subscription is LRS-3 (read from the live systems)."""
-    m = re.match(r"^([A-Za-z]*)O-(.+)$", order_id or "")
-    return [f"{m.group(1)}S-{m.group(2)}"] if m else []
+    """Order ids look like LRO-3; the same box's subscription is LRS-3 (read from the live systems).
+    Other spellings of the same pairing are tried too (ORD-7 / O-7 -> SUB-7, S-7)."""
+    oid = order_id or ""
+    out: list[str] = []
+    m = re.match(r"^([A-Za-z]*)O-(.+)$", oid)
+    if m:
+        out.append(f"{m.group(1)}S-{m.group(2)}")
+    m = re.match(r"^(?:ORDER|ORD|O)[-_](.+)$", oid, re.I)
+    if m:
+        out += [f"SUB-{m.group(1)}", f"S-{m.group(1)}"]
+    return _uniq(out)
+
+
+def ticket_sub_ids(tid: str | None) -> list[str]:
+    """A ticket T-7 / TK-7 / LR-7 about a box: the subscription ids that pair with it (SUB-7, S-7, LRS-7).
+    Only lookup keys: a hit is still checked against the ticket's customer."""
+    m = re.match(r"^([A-Za-z]+)[-_](.+)$", tid or "")
+    if not m:
+        return []
+    pre, rest = m.group(1), m.group(2)
+    out = [f"SUB-{rest}", f"S-{rest}"]
+    if pre.upper() not in ("T", "TK", "TKT", "TICKET"):
+        out.append(f"{pre}S-{rest}")
+    return _uniq(out)
+
+
+def _truthy(v: Any) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return v != 0
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "yes", "y", "1", "on")
+    return False
+
+
+def order_flag(order: dict, flag: str) -> bool:
+    """P13: the order's final_sale / gift_card flag, however the order service writes it
+    (top-level bool, a 'flags' list/dict, or the order's type)."""
+    if not isinstance(order, dict):
+        return False
+    words = {flag, flag.replace("_", ""), flag.replace("_", " "), flag.replace("_", "-")}
+    for k in (flag, f"is_{flag}", flag.replace("_", "")):
+        if k in order and _truthy(order.get(k)):
+            return True
+    flags = order.get("flags") or order.get("tags") or order.get("labels")
+    if isinstance(flags, dict):
+        if any(str(k).lower() in words and _truthy(v) for k, v in flags.items()):
+            return True
+    elif isinstance(flags, (list, tuple)):
+        if any(str(x).strip().lower() in words for x in flags):
+            return True
+    elif isinstance(flags, str) and any(w in flags.lower() for w in words):
+        return True
+    for k in ("type", "order_type", "kind", "category", "payment_method", "paid_with", "sale_type"):
+        v = order.get(k)
+        if isinstance(v, str) and v.strip().lower() in words:
+            return True
+    return False
 
 
 def sub_id_in(*sources: Any) -> str | None:
@@ -481,15 +620,32 @@ async def locate_subscription(ctx: Any, payload: dict, ticket: dict, order: dict
         got, _ = await read(ctx, "orders_get_subscription", {"subscription_id": sid})
         return got if isinstance(got, dict) and not got.get("error") else None
 
+    def theirs(got: dict) -> bool:
+        # a record that names its customer must name the ticket's customer; one that names none is
+        # identified by the systems' own pairing (order / ticket / customer id), never by the text alone
+        owner = _id(first(got, "customer", "customer_id"), "customer_id")
+        return not (owner and customer and not same_party(owner, customer))
+
     sid = sub_id_in(payload or {}, ticket or {}, order or {})
     if sid:
         got = await get(sid)
         if got is not None:
             return sid, got
-    for key in (*derived_sub_ids(order_id), order_id, customer):
+    tid = payload_ticket_id(payload or {}) or _id(first(ticket or {}, "ticket_id", "id"))
+    for key in (*derived_sub_ids(order_id), order_id, customer, *ticket_sub_ids(tid)):
         got = await get(key)
-        if got is not None:
+        if got is not None and theirs(got):
             return _id(first(got, "subscription_id", "id")) or str(key), got
+    if customer:
+        found, _ = await read(ctx, "orders_search", {"customer": customer})
+        ids = found.get("order_ids") or found.get("subscription_ids") or found.get("ids") \
+            if isinstance(found, dict) else found if isinstance(found, list) else None
+        for x in (ids or [])[:5]:
+            xid = _id(x, "order_id", "subscription_id")
+            for key in (xid, *derived_sub_ids(xid)):
+                got = await get(key)
+                if got is not None and theirs(got):
+                    return _id(first(got, "subscription_id", "id")) or str(key), got
     for cand in rd.sub_ids_in_text(text):
         got = await get(cand)
         if got is None:
@@ -658,7 +814,7 @@ async def decide_ticket(d: Delivery, ctx: Any) -> Plan | Outcome:
         if sub_hit is not None:
             order = {}
             customer = customer or _id(first(sub_hit[1], "customer", "customer_id"), "customer_id")
-        elif reading["intent"] == "swap" and not reading.get("swap_to"):
+        elif reading["intent"] == "swap" and not [w for w in reading.get("swap_to") or [] if not vague_meal(w)]:
             # P11: the requested meal is unclear: ask which meal, change nothing (pending)
             return ask_plan(tid, cfg, rs_id, rules0 + ["P11", "P2"], "swap without a clear requested meal; nothing "
                             "changed", "Thanks for getting in touch. Could you let us know which meal you'd like "
@@ -805,11 +961,7 @@ async def find_duplicate(ctx: Any, tid: str, order_id: str, customer: str, readi
                 if cont is None or key < cont[0]:
                     cont = (key, oid, o)
                 continue
-        otext = ticket_text(o)
-        if otext.strip() or o.get("kind"):
-            oread = await rd.read_ticket(ctx, otext, o)
-            if not _same_request(oread["intent"], intent):
-                continue
+        # P7: same customer, same box/order, earlier and unmerged -> a duplicate (whatever its wording)
         if best is None or key < best:
             best = key
     if cont:
@@ -834,7 +986,8 @@ def record(ctx: Any, t: Ticket, action: str, day: str | None, week: str | None, 
         d0 = t.created_local.date()
         week = tm.iso_week(d0 + timedelta(days=(7 - d0.weekday()) % 7))
     ctx.memory_put(f"boxlog:{week}:{t.tid}:{action}",
-                   {"ticket": t.tid, "action": action, "day": day, "detail": detail, "rolled": rolled})
+                   {"ticket": t.tid, "action": action, "day": day, "detail": detail, "rolled": rolled,
+                    "made": t.created.astimezone(tm.zone("UTC")).isoformat()})
 
 
 # ====================================================================== one ticket ============
@@ -1081,8 +1234,8 @@ class Ticket:
         if until is None:
             # D8: no end week given -> not guessed; ask and wait (pending)
             return self.ask(["P10"], "pause without an end week; nothing changed",
-                            "Thanks for getting in touch. Happy to pause your boxes. Until which week would you like "
-                            "the pause to run? Just reply with the week or a date and we'll set it up.", "pause_until")
+                            "Thanks for getting in touch. Happy to pause your boxes: until when would you like the "
+                            "pause to run? Just reply with the week or a date and we'll set it up.", "pause_until")
         until_week = tm.iso_week(until)
         body = f"We've paused your boxes from {tm.box_label(box)} until week {until_week}."
         if past:
@@ -1179,6 +1332,7 @@ class Ticket:
                         "changed yet.", "swap_meal")
 
     async def swap(self) -> Plan:
+        self.reading["swap_to"] = [w for w in self.reading.get("swap_to") or [] if not vague_meal(w)]
         h = await self.subscription()
         if h:
             # nothing to check or change without a meal: ask which one first (P11)
@@ -1191,7 +1345,7 @@ class Ticket:
             wanted = [n for n in rd.mentioned([r["name"] for r in records], self.text) if rd.norm(n) not in current]
         if not wanted:
             return self._ask_meal()
-        declared = allergen_list(first(sub, *DECLARED_ALLERGEN_KEYS))
+        declared = declared_allergens(sub)
         if declared is None:
             return self.handoff(["C1", "P11"], "subscription's declared allergens unreadable; no swap",
                                 "Thanks for getting in touch. We want to double-check that meal against your allergens "
@@ -1272,8 +1426,8 @@ class Ticket:
                                 f"Thanks for getting in touch, and sorry about this. This claim is outside the "
                                 f"{window}-day window for delivery issues, so we've passed it to our team and a "
                                 f"teammate will look at it and follow up with you today.")
-        if self.order.get("gift_card") is True or self.order.get("final_sale") is True:
-            flag = "gift card" if self.order.get("gift_card") is True else "final sale"
+        if order_flag(self.order, "gift_card") or order_flag(self.order, "final_sale"):
+            flag = "gift card" if order_flag(self.order, "gift_card") else "final sale"
             return self.handoff(rules + ["P13"], f"{flag} order; no money",
                                 _team_msg("this order needs a closer look from our team"))
         if kind == "spoiled" and self.cfg.photo_required and not self.reading["photo"]:
@@ -1282,11 +1436,10 @@ class Ticket:
                             "have it we'll add store credit for the meal to your account.", "photo")
         amount, meals, count = meal_amount(self.order, None, self.text, self.reading)
         if amount is None:
-            sid = sub_id_in(self.d.payload or {}, self.ticket, self.order) or (derived_sub_ids(self.order_id) or [None])[0]
-            if sid:
-                sub, _ = await read(self.ctx, "orders_get_subscription", {"subscription_id": sid})
-                if isinstance(sub, dict):
-                    amount, meals, count = meal_amount(self.order, sub, self.text, self.reading)
+            hit = await locate_subscription(self.ctx, self.d.payload or {}, self.ticket, self.order, self.order_id,
+                                            self.customer, self.text)
+            if hit is not None:
+                amount, meals, count = meal_amount(self.order, hit[1], self.text, self.reading)
         if amount is None or amount <= 0:
             return self.ask(rules, "meal or its price not identified; no money",
                             f"We're sorry about this. Could you tell us which meal was "
@@ -1337,11 +1490,26 @@ async def packing_report(d: Delivery, ctx: Any) -> Plan | Outcome:
     kitchen, _ = await read(ctx, "kitchen_get_cutoffs", {})
     cuts = tm.cutoff_map(p, kitchen if isinstance(kitchen, dict) else None)
     week = report_week(d, tz)
-    rows = [v for _, v in ctx.memory_list(f"boxlog:{week}:") if isinstance(v, dict)]
+    # the box changes for this week's boxes, plus every change made since the previous report
+    # (each listed once, with the week of the box it affects)
+    rows = [dict(v, box_week=week) for _, v in ctx.memory_list(f"boxlog:{week}:") if isinstance(v, dict)]
+    seen = {(r.get("ticket"), r.get("action")) for r in rows}
+    now_utc = d.now.astimezone(tm.zone("UTC")).isoformat()
+    last = ctx.memory_get("packing-report:last")
+    for k, v in ctx.memory_list("boxlog:"):
+        if not isinstance(v, dict) or (v.get("ticket"), v.get("action")) in seen:
+            continue
+        made = str(v.get("made") or "")
+        if made and (not last or made > str(last)) and made <= now_utc:
+            seen.add((v.get("ticket"), v.get("action")))
+            rows.append(dict(v, box_week=k.split(":")[1]))
+    ctx.memory_put("packing-report:last", now_utc)
     by_day: dict[str, list[str]] = {}
     for r in rows:
         label = (r.get("day") or "other").lower()
-        rolled = " (rolled to this week: after last week's cutoff)" if r.get("rolled") else ""
+        rolled = " (rolled to the following week: asked after the packing cutoff)" if r.get("rolled") else ""
+        if r.get("box_week") and r.get("box_week") != week:
+            rolled += f" (box week {r['box_week']})"
         by_day.setdefault(label, []).append(f"{r.get('action')}: {r.get('detail')}{rolled} [ticket {r.get('ticket')}]")
     order = [day for day in tm.DAYS if day in cuts]
     lines = [f"Packing report {week}: box changes made by the desk, per delivery day."]

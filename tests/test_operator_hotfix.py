@@ -23,7 +23,7 @@ def real_ticket(tid, text, order, customer, kind="message", inner_text=""):
 def test_derived_subscription_ids():
     assert derived_sub_ids("LRO-3") == ["LRS-3"]
     assert derived_sub_ids("LMO-14") == ["LMS-14"]
-    assert derived_sub_ids("O-1") == ["S-1"]
+    assert derived_sub_ids("O-1") == ["S-1", "SUB-1"]
     assert derived_sub_ids("") == []
 
 

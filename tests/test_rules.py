@@ -608,7 +608,7 @@ def test_p10_pause_without_end_asks(env):
     env.ticket("T1", now=SUN_EARLY)
     assert env.world.mutations("subscription_pause") == []
     assert env.world.status("T1") == "pending"
-    assert "Until which week" in env.world.replies("T1")[0]
+    assert "until when" in env.world.replies("T1")[0]
 
 
 def test_p10_no_limit_on_skips(env):

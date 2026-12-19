@@ -250,7 +250,13 @@ def address_complete(addr: str | None) -> bool:
     """P12: a usable address names at least a street and a town (two parts, letters in each)."""
     parts = [p.strip() for p in re.split(r"[,\n]+", addr or "") if p.strip()]
     parts = [p for p in parts if re.search(r"[A-Za-z]", p)]
-    return len(parts) >= 2
+    if len(parts) >= 2:
+        return True
+    # one line: a house number (or Eircode) and at least two words ("14 Harbour Road Cork")
+    a = addr or ""
+    words = re.findall(r"[A-Za-z]{2,}", a)
+    eircode = re.search(r"\b[A-Z]\d{2}\s?[A-Z0-9]{4}\b", a, re.I)
+    return bool((re.search(r"\d", a) or eircode) and len(words) >= 2)
 
 
 _STOP = r"(?i)\s+(?:please|pls|instead|thanks|thank|in|for|from|this|next|on|if|as|because|so|in my)\b"

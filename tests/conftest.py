@@ -81,7 +81,10 @@ class FakeWorld:
             return self.tickets.get(a["ticket_id"]) or {"error": "ticket_unknown"}
         if tool == "helpdesk_search":
             q = a["query"]
-            return {"ticket_ids": [t["id"] for t in self.tickets.values() if q in (t.get("order_id"), t.get("customer"))]}
+            def keys(t):
+                inner = t.get("ticket") if isinstance(t.get("ticket"), dict) else {}
+                return (t.get("order_id"), t.get("customer"), inner.get("order_id"), inner.get("customer"))
+            return {"ticket_ids": [t["id"] for t in self.tickets.values() if q in keys(t)]}
         if tool == "orders_get":
             return self.orders.get(a["order_id"]) or {"error": "order_unknown"}
         if tool == "orders_get_subscription":

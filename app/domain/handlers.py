@@ -39,12 +39,13 @@ HANDOFF = "open"  # D13; replaced by params.json's escalation.status on the firs
 _REPLIES: dict = {}
 _APPROVALS: dict = {}
 _FIRST_PARAMS: dict = {}
+_RULE_IDS: dict[str, list[str]] = {}
 
 
 def configure(params: Any) -> None:
     """The mold's non-rule sections (escalation status, reply style, approval inclusivity) from the kernel's
     params (app/domain/params.json, as loaded by the kernel: no file I/O in the domain)."""
-    global HANDOFF, _REPLIES, _APPROVALS, _FIRST_PARAMS
+    global HANDOFF, _REPLIES, _APPROVALS, _FIRST_PARAMS, _RULE_IDS
     if not isinstance(params, dict):
         return
     HANDOFF = str((params.get("escalation") or {}).get("status") or HANDOFF)
@@ -53,6 +54,8 @@ def configure(params: Any) -> None:
     rss = params.get("rule_sets") or []
     if rss and isinstance(rss[0], dict):
         _FIRST_PARAMS = dict(rss[0].get("params") or {})
+    _RULE_IDS = {str(rs.get("id", "")): [str(r.get("id")) for r in rs.get("rules") or [] if isinstance(r, dict)]
+                 for rs in rss if isinstance(rs, dict)}
 
 
 def _params_from_file() -> dict:
@@ -63,8 +66,10 @@ def _params_from_file() -> dict:
 class Cfg:
     """Everything numeric or named that the rules use, read from the rule set's params."""
 
-    def __init__(self, p: dict):
+    def __init__(self, p: dict, rs_id: str = ""):
         self.p = p or {}
+        self.rs_id = rs_id
+        self.rule_ids = set(_RULE_IDS.get(rs_id) or [])
         lim = self.p.get("limit", self.p.get("approval_limit_cents", _APPROVALS.get("limit_cents")))
         self.limit = int(lim) if lim is not None else None
         self.limit_inclusive = bool(_APPROVALS.get("inclusive_at_limit", True))
@@ -76,6 +81,18 @@ class Cfg:
         self.tz = str(self.p.get("timezone") or _DEFAULT_TZ)
         self.claim_window = int(self.p["claim_window"]) if self.p.get("claim_window") is not None else None
         self.photo_required = bool(self.p.get("photo_required", True))
+        # CHG2-1 (1.1.0): missing-item refunds over approval_limit_cents (€20.00, exclusive) need #accounts
+        mlim = self.p.get("approval_limit_cents")
+        self.missing_limit = int(mlim) if ("CHG2-1" in self.rule_ids and mlim is not None) else None
+        # CHG2-2 (1.1.0): spoiled items with a photo are refunded to the card instead of credited
+        self.spoiled_to_card = "CHG2-2" in self.rule_ids
+        # P1 cutoffs a change order moved (differ from the first rule set): they win over the kitchen's answer
+        self.pinned_cutoffs = [k[:3] for k, v in self.p.items()
+                               if str(k).endswith("_cutoff") and k in _FIRST_PARAMS and _FIRST_PARAMS.get(k) != v]
+
+    def needs_missing_approval(self, cents: int) -> bool:
+        """CHG2-1: a missing-item refund over €20.00 (2000 cents; exactly €20.00 needs none) needs #accounts."""
+        return self.missing_limit is not None and cents > self.missing_limit
 
     def needs_accounts(self, cents: int) -> bool:
         """P5: €300.00 or more (30000 cents, inclusive at the limit) needs #accounts approval."""
@@ -755,7 +772,7 @@ async def decide_ticket(d: Delivery, ctx: Any) -> Plan | Outcome:
     payload = d.payload or {}
     tid = payload_ticket_id(payload)
     rs_id, p = ctx.rule_set()
-    cfg = Cfg(p)
+    cfg = Cfg(p, rs_id)
     if not tid:
         return Outcome("rejected", "ticket.created without a ticket_id; nothing to reply to")
 
@@ -770,7 +787,7 @@ async def decide_ticket(d: Delivery, ctx: Any) -> Plan | Outcome:
 
     created = tm.to_dt(first(ticket, "created_at", "created"), "UTC") or ctx.now
     rs_id, p = ctx.rule_set(anchor=created.isoformat())
-    cfg = Cfg(p)
+    cfg = Cfg(p, rs_id)
     text = ticket_text(ticket)
     reading = await rd.read_ticket(ctx, text, ticket)
     ctx.trace("reading", ticket=tid, reading={k: v for k, v in reading.items() if k != "new_address"})
@@ -1068,7 +1085,8 @@ class Ticket:
             if isinstance(kitchen, dict) and kitchen.get("tz"):
                 self.tz = str(kitchen["tz"])
                 self.created_local = self.created.astimezone(tm.zone(self.tz))
-            self._cuts = tm.cutoff_map(self.p, kitchen if isinstance(kitchen, dict) else None)
+            self._cuts = tm.cutoff_map(self.p, kitchen if isinstance(kitchen, dict) else None,
+                                       self.cfg.pinned_cutoffs)
             days = self.p.get("delivery_days")
             if isinstance(days, list) and days:
                 self._cuts = {k: v for k, v in self._cuts.items() if k in [str(x).lower()[:3] for x in days]} or self._cuts
@@ -1102,7 +1120,7 @@ class Ticket:
 
     # ---------------------------------------------------------------- acting --------------------
     def act(self, rules: list[str], steps: list[Step], done_body: str, summary: str, data: dict | None = None,
-            what: str = "") -> Plan:
+            what: str = "", missing_approval: bool = False) -> Plan:
         """Do the change(s)/money, confirm, solve; behind P6 (office) and/or P5 (accounts) approvals.
 
         With an approval, the request step runs first in ``pre`` (P5/P6: the first call is the approval request),
@@ -1110,8 +1128,10 @@ class Ticket:
         tid, cfg = self.tid, self.cfg
         money = sum(s.money_cents or 0 for s in steps)
         office = cfg.is_office(self.customer) and money >= cfg.office_from
-        accounts = money > 0 and cfg.needs_accounts(money)
-        rules = self._rules(rules + (["P6"] if office else []) + (["P5"] if accounts else []) + ["P2"])
+        p5 = money > 0 and cfg.needs_accounts(money)
+        accounts = p5 or (money > 0 and missing_approval)
+        rules = self._rules(rules + (["P6"] if office else []) + (["P5"] if p5 else [])
+                            + (["CHG2-1"] if accounts and not p5 else []) + ["P2"])
         final = SOLVED
         tail: list[Step] = []
         others = [i for i in self.reading.get("secondary") or [] if i != self.reading["intent"]]
@@ -1411,6 +1431,9 @@ class Ticket:
     # ---------------------------------------------------------------- C3 / P3 / P4 / P13 --------
     async def complaint(self, kind: str) -> Plan:
         rules = ["C3", "P3" if kind == "missing" else "P4"]
+        to_card = kind == "missing" or self.cfg.spoiled_to_card
+        if kind != "missing" and to_card:
+            rules.append("CHG2-2")
         delivered = first(self.order, "delivered_at", "delivered")
         dl = tm.to_dt(delivered, self.order.get("tz") or self.tz) if delivered else None
         if dl is None:
@@ -1431,9 +1454,10 @@ class Ticket:
             return self.handoff(rules + ["P13"], f"{flag} order; no money",
                                 _team_msg("this order needs a closer look from our team"))
         if kind == "spoiled" and self.cfg.photo_required and not self.reading["photo"]:
-            return self.ask(["C3", "P4"], "spoiled item without a photo; no money",
+            return self.ask(rules, "spoiled item without a photo; no money",
                             "We're so sorry your meal wasn't right. Could you reply with a photo of it? As soon as we "
-                            "have it we'll add store credit for the meal to your account.", "photo")
+                            "have it we'll " + ("refund the meal to the card you paid with." if to_card else
+                                                "add store credit for the meal to your account."), "photo")
         amount, meals, count = meal_amount(self.order, None, self.text, self.reading)
         if amount is None:
             hit = await locate_subscription(self.ctx, self.d.payload or {}, self.ticket, self.order, self.order_id,
@@ -1462,10 +1486,12 @@ class Ticket:
                                     _team_msg("we already have a claim for this meal on your order"))
         capped = min(amount, remaining)
         what = ", ".join(meals) if meals else f"{count} meal{'s' if count != 1 else ''}"
-        tool = REFUND_TOOL if kind == "missing" else CREDIT_TOOL
+        tool = REFUND_TOOL if to_card else CREDIT_TOOL
+        how = ("card refund at meal price" if kind == "missing" else
+               "card refund, photo received" if to_card else "store credit, photo received")
         reason = (f"{'Missing' if kind == 'missing' else 'Spoiled'} {what} on order {self.order_id}, ticket "
-                  f"{self.tid} ({'card refund at meal price' if kind == 'missing' else 'store credit, photo received'})")
-        step = Step(id="refund" if kind == "missing" else "credit", tool=tool,
+                  f"{self.tid} ({how})")
+        step = Step(id="refund" if to_card else "credit", tool=tool,
                     args={"order_id": self.order_id, "amount": capped, "reason": reason[:2000]},
                     scope=f"order:{self.order_id}/items:{','.join(sorted(item_keys))}", money_cents=capped)
         if capped < amount:
@@ -1476,11 +1502,16 @@ class Ticket:
             done = (f"We're sorry {what} didn't make it into your box. We've refunded {euro(capped)} to the card "
                     "you paid with; it can take a few days to show.")
             desc = f"card refund {euro(capped)} for missing {what}"
+        elif to_card:
+            done = (f"We're sorry about the spoiled {what}, and thanks for the photo. We've refunded {euro(capped)} "
+                    "to the card you paid with; it can take a few days to show.")
+            desc = f"card refund {euro(capped)} for spoiled {what}"
         else:
             done = (f"We're sorry about the spoiled {what}, and thanks for the photo. We've added {euro(capped)} in "
                     "store credit to your account.")
             desc = f"store credit {euro(capped)} for spoiled {what}"
-        return self.act(rules, [step], done, f"{desc} on order {self.order_id}", data={"kind": kind}, what=desc)
+        return self.act(rules, [step], done, f"{desc} on order {self.order_id}", data={"kind": kind}, what=desc,
+                        missing_approval=kind == "missing" and self.cfg.needs_missing_approval(capped))
 
 
 # ====================================================================== P14 report ============
@@ -1488,7 +1519,7 @@ async def packing_report(d: Delivery, ctx: Any) -> Plan | Outcome:
     rs_id, p = ctx.rule_set()
     tz = str(p.get("timezone") or _DEFAULT_TZ)
     kitchen, _ = await read(ctx, "kitchen_get_cutoffs", {})
-    cuts = tm.cutoff_map(p, kitchen if isinstance(kitchen, dict) else None)
+    cuts = tm.cutoff_map(p, kitchen if isinstance(kitchen, dict) else None, Cfg(p, rs_id).pinned_cutoffs)
     week = report_week(d, tz)
     # the box changes for this week's boxes, plus every change made since the previous report
     # (each listed once, with the week of the box it affects)

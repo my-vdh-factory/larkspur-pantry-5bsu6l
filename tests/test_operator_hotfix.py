@@ -2,8 +2,9 @@
 
 * Volume tickets (LR-/LM-) carry no subscription id; the subscription of order LRO-3 is LRS-3.
 * Order lines name the meal under "item", price it in euros as a string, and include fee lines.
-* The previous product's change 1.1.0 (spoiled items refunded to the card) does NOT apply here:
-  this mold's P4 gives store credit for spoiled items at any date; below P5's €300.00 no approval is asked.
+* Spoiled items: store credit before 2026-03-10T13:00Z; from then on this mold's own change 1.1.0 (CHG2-2,
+  larkspur-change-1) refunds them to the card. (The earlier note that the previous product's 1.1.0 did not
+  apply here was superseded by that change order.)
 """
 
 from __future__ import annotations
@@ -82,11 +83,11 @@ def test_spoiled_with_photo_is_store_credit_below_limit(env):
     assert env.world.status("LK-2") == "solved"
 
 
-def test_spoiled_with_photo_after_old_change_date_is_still_store_credit(env):
+def test_spoiled_with_photo_after_change_1_1_0_is_refunded_to_the_card(env):
     _spoiled(env)
     env.ticket("LK-2", order="LKO-2", now=AFTER_CHANGE)  # delivered Fri 6th: inside the 7-day window
-    assert [c["amount"] for c in env.world.mutations("payments_issue_credit")] == [1400]
-    assert not env.world.mutations("payments_refund")
+    assert [c["amount"] for c in env.world.mutations("payments_refund")] == [1400]
+    assert not env.world.mutations("payments_issue_credit")
 
 
 def test_live_nested_ticket_shape_is_read(env):

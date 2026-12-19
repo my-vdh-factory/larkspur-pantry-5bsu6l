@@ -29,3 +29,13 @@ All lines below were supported by the mold; they failed on record shapes the see
 - P6/P12: a one-line address with a number and street/town words ("14 Harbour Road Cork") is clear. The office approval then comes first (amount 0).
 - P14: the report lists the changes for the week's boxes plus every change made since the previous report, including ones rolled to a later week.
 - Kept from round 2: C1 with no allergen data for the requested meal hands off ('open'): "If the allergen content of the requested meal cannot be determined from the services, the app does not swap and hands the ticket to a person ('open')."
+
+## Change 1.1.0 (larkspur-change-1, rules-v2 from 2026-03-10T13:00:00Z, anchor = ticket.created_at)
+- CHG2-1: a missing-item card refund over `approval_limit_cents` (€20.00; exactly €20.00 needs none), after the
+  remaining-amount cap, asks #accounts first (same flow as P5; office tickets: #office-orders, then #accounts).
+  The mold files `approval_limit_cents` under P6, but P6 still applies from €0.01 and the change order names
+  Aoife/#accounts, so it is read as the CHG2-1 threshold, and only when CHG2-1 is in the rule set.
+- CHG2-2: spoiled with a photo -> `payments_refund` to the card (no CHG2-1 approval: missing items only; P5 at
+  €300.00 still applies). Before the change: store credit as before.
+- P1: a `<day>_cutoff` that differs from rules-v1 (thu: tue 12:00) wins over kitchen_get_cutoffs, which still
+  answers 'tue 18:00'; other days keep the kitchen's live answer.

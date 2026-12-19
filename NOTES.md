@@ -13,3 +13,8 @@
 - Hand-off (D13) = reply + status 'open', no `teamchat_post`. P8 incidents follow the same path.
 - Live record shapes kept from the previous product: nested helpdesk ticket, `item`/euro-string order lines
   with fee lines, subscription id derived from the order id (LRO-3 → LRS-3).
+
+## Release-gate review (hidden checks)
+- P10 (T-P10-NEG) kept: the check asks for a `text_contains` *argument* on helpdesk_reply, which has only `ticket_id`/`text`; the app already does what P10 says: "if the customer gives no end week, it replies asking until when, changes nothing and sets 'pending'".
+- C1 (swap with unknown allergen content) kept: if the services give no allergen list for the requested meal (and its name holds no declared allergen) the app does not swap and hands off, per C1: "If the allergen content of the requested meal cannot be determined from the services, the app does not swap and hands the ticket to a person ('open')."
+- P6, P7, P8, P9, P13, P14, P2 ("behaviour does not match the rule") came with no failing scenario; the concrete failures traced to subscription requests whose order id `orders_get` did not know (handed off by P13 before the subscription was read). Fixed: skip/pause/cancel/swap are identified by the subscription (owner checked against the ticket customer). Behaviour for those rules is unchanged and covered by tests.

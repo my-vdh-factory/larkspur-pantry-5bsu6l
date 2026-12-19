@@ -42,7 +42,9 @@ def big_item(env, price, remaining=None, name="Party Platter"):
 
 # ---------------------------------------------------------------- code rules -------------------
 def test_domain_imports_stay_on_the_allowlist():
-    banned = {"subprocess", "socket", "random", "requests", "httpx", "urllib"}
+    # the release gate's static check: no file/OS access (pathlib, os, io) from the domain either
+    allowed = {"__future__", "re", "datetime", "typing", "zoneinfo", "decimal", "dataclasses", "json", "math",
+               "functools", "itertools", "collections", "enum", "app", "pydantic", "dateutil"}
     for f in Path("app/domain").glob("*.py"):
         src = f.read_text()
         tree = ast.parse(src)
@@ -53,8 +55,8 @@ def test_domain_imports_stay_on_the_allowlist():
                 names = [(node.module or "").split(".")[0]]
             else:
                 continue
-            assert not banned.intersection(names), (f, names)
-        assert not re.search(r"datetime\.now\(|time\.time\(|date\.today\(", src), f
+            assert set(names) <= allowed, (f, node.lineno, names)
+        assert not re.search(r"datetime\.now\(|time\.time\(|date\.today\(|\bopen\(|read_text\(", src), f
 
 
 # ---------------------------------------------------------------- P2 reply style ---------------
